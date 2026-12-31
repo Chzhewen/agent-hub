@@ -1,0 +1,23 @@
+{
+  "name": "@hub/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning src/main.ts"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.13.0",
+    "@hub/core": "workspace:*",
+    "@hub/shared": "workspace:*",
+    "hono": "^4.6.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.6.3",
+    "@electric-sql/pglite-socket": "0.3.4",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@types/ssh2": "^1.15.6",
+    "ssh2": "1.17.0"
+  }
+}

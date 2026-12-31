@@ -1,0 +1,22 @@
+{
+  "name": "agent-hub",
+  "private": true,
+  "packageManager": "pnpm@12.3.4",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "build": "pnpm -r run build",
+    "start": "node --disable-warning=ExperimentalWarning apps/server/src/main.ts",
+    "typecheck": "tsc -p tsconfig.json && tsc -p apps/web/tsconfig.json",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.7"
+  }
+}

@@ -1,0 +1,44 @@
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: #f5f7fa;
+}
+
+.mono {
+  font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, 'Courier New', monospace;
+}
+
+/* 标识符、默认值这类长串：优先在空格处换行，没有空格的长串才从中间断开，不把表格撑宽 */
+.wrap {
+  overflow-wrap: anywhere;
+}
+
+.code-area {
+  font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, 'Courier New', monospace;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nowrap {
+  white-space: nowrap;
+}
+
+/* 表结构浏览里当前选中的表 */
+.ant-table-tbody > tr.row-selected > td {
+  background: #eaf1ff;
+}
+
+.ant-table-tbody > tr.row-selected:hover > td {
+  background: #eaf1ff;
+}

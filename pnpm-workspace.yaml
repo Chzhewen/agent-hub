@@ -1,0 +1,9 @@
+packages:
+  - apps/*
+  - packages/*
+
+# 这几个包的安装脚本只是尝试编译可选的原生加速模块，不执行时自动用纯 JS 实现。
+allowBuilds:
+  cpu-features: false
+  esbuild: false
+  ssh2: false
