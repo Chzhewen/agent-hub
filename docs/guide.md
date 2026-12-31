@@ -1,6 +1,6 @@
 # 安装与配置
 
-[返回首页](../README.md) · [演示教程](quickstart.md) · [安全说明](../SECURITY.md)
+[返回首页](../README.md) · [快速上手](quickstart.md) · [安全说明](../SECURITY.md)
 
 ## 维护数据
 

@@ -1,6 +1,6 @@
 # 参与开发
 
-建议先用[订单演示](docs/quickstart.md)熟悉流程。报告问题时请附上操作系统、Node.js 和 pnpm 版本、客户端名称、最小复现步骤和预期结果。涉及凭证或权限的问题请参考[安全说明](SECURITY.md)。
+建议先按[快速上手](docs/quickstart.md)验证知识同步。报告问题时请附上操作系统、Node.js 和 pnpm 版本、客户端名称、最小复现步骤和预期结果。涉及凭证或权限的问题请参考[安全说明](SECURITY.md)。
 
 ## 本地开发
 
@@ -21,6 +21,10 @@ pnpm dev
 | `packages/shared` | 共享类型与 Zod 校验 |
 | `packages/core` | SSH、数据库、凭证、同步和导出 |
 | `packages/plugin` | MCP 服务、命令行和安装器 |
+
+## 可选的数据库测试
+
+开发数据库功能时，可在另一个终端运行 `node scripts/demo-pg.mjs`。在「数据库」中添加 PostgreSQL 连接，主机填 `127.0.0.1`，端口填 `54329`，数据库和用户名都填 `postgres`，密码留空。执行 `SELECT count(*) FROM orders` 应返回 4。数据由脚本生成，按 Ctrl+C 停止后清空。
 
 ## 提交前
 
