@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { defaultDshPaths, parseDshDatasourceFile, parseDshSshFile } from '../src/dsh-import.ts';
 
@@ -96,9 +97,17 @@ describe('parseDshDatasourceFile', () => {
 });
 
 describe('defaultDshPaths', () => {
-  it('Windows 下指向 %APPDATA%\\dsh-desktop\\harness', () => {
-    const p = defaultDshPaths('C:\\Users\\u', { APPDATA: 'C:\\Users\\u\\AppData\\Roaming' });
-    expect(p.ssh).toBe('C:\\Users\\u\\AppData\\Roaming\\dsh-desktop\\harness\\dsh-ssh.json');
-    expect(p.datasource).toBe('C:\\Users\\u\\AppData\\Roaming\\dsh-desktop\\harness\\dsh-datasource\\connections.json');
+  it('优先使用自定义 APPDATA 目录，路径分隔符跟随当前系统', () => {
+    const appData = join('custom', 'Roaming');
+    const p = defaultDshPaths('home', { APPDATA: appData });
+    expect(p.ssh).toBe(join(appData, 'dsh-desktop', 'harness', 'dsh-ssh.json'));
+    expect(p.datasource).toBe(join(appData, 'dsh-desktop', 'harness', 'dsh-datasource', 'connections.json'));
+  });
+
+  it('没有 APPDATA 时使用当前系统的默认用户目录', () => {
+    const p = defaultDshPaths('home', {});
+    const root = process.platform === 'win32' ? join('home', 'AppData', 'Roaming') : join('home', '.config');
+    expect(p.ssh).toBe(join(root, 'dsh-desktop', 'harness', 'dsh-ssh.json'));
+    expect(p.datasource).toBe(join(root, 'dsh-desktop', 'harness', 'dsh-datasource', 'connections.json'));
   });
 });
