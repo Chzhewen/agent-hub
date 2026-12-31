@@ -159,7 +159,7 @@ function DshImport({ info, onDone }: { info: OverviewData['dshImport']; onDone: 
             <SkippedList title="跳过的连接" items={report.db.skipped} />
             {report.dryRun ? (
               <Typography.Paragraph type="secondary" style={{ marginTop: 8 }}>
-                导入的只是配置和凭证，不会去连接任何主机或数据库。凭证在平台上加密保存，只通过加密的同步通道交给插件。
+                导入的只是配置和凭证，不会去连接任何主机或数据库。请在「导出与设备」中为需要使用这些连接的设备单独授权。
               </Typography.Paragraph>
             ) : null}
           </div>
@@ -291,7 +291,7 @@ export function Overview() {
       <div style={{ marginTop: 8 }}>
         <SafetyCertificateOutlined style={{ color: '#999' }} />{' '}
         <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-          导出的插件包里只有同步客户端和工具。主机、数据库的凭证在平台上加密保存，通过加密的同步通道交给插件，由工具内部使用，不会出现在对话里。是否允许某次操作由各 agent 平台自己的权限设置决定。
+          新设备默认只同步技能和知识。请在「导出与设备」的「授权与同步」中选择允许访问的主机和数据库。每次连接需要平台在线验证。
         </Typography.Text>
       </div>
     </div>

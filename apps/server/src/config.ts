@@ -1,5 +1,5 @@
 /** 运行配置：全部来自环境变量，未设置时用适合本机开发的默认值。 */
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { defaultDshPaths, defaultSkillRoots, type DshPaths } from '@hub/core';
@@ -29,6 +29,9 @@ export interface Config {
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  if (env.HUB_MASTER_KEY_FILE && env.HUB_MASTER_KEY) throw new Error('只能设置一个主密钥来源');
+  const key = env.HUB_MASTER_KEY_FILE ? readFileSync(env.HUB_MASTER_KEY_FILE, 'utf8').trim() : env.HUB_MASTER_KEY;
+  if (env.HUB_MASTER_KEY_FILE && !key) throw new Error('外部主密钥文件为空');
   const port = Number(env.HUB_PORT ?? 5173);
   const host = env.HUB_HOST ?? '127.0.0.1';
   const skillRoots = (env.HUB_SKILL_ROOTS ?? '').split(';').map((dir) => dir.trim()).filter(Boolean);
@@ -44,7 +47,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     allowLocalImport: env.HUB_ALLOW_LOCAL_IMPORT !== '0',
     dshPaths: defaultDshPaths(homedir(), env),
     skillRoots: skillRoots.length > 0 ? skillRoots : defaultSkillRoots(homedir()),
-    masterKeyEnv: env.HUB_MASTER_KEY ?? null,
+    masterKeyEnv: key ?? null,
   };
 }
 

@@ -2,7 +2,7 @@
  * 插件的运行时：从平台同步能力数据、缓存、把技能落到本机、记录审计。
  * 同步包在磁盘上保持加密状态（和传输时一样），用的时候才在内存里解密。
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -10,13 +10,14 @@ import {
   SyncAuthError,
   fetchBundleSealed,
   fetchManifest,
+  fetchTarget,
   materializeSkills,
   openPayload,
   sendAck,
   skillsFromBundle,
 } from '@hub/core';
 import { usesMarketplace, type PluginConfig, type SyncBundle } from '@hub/shared';
-import { normalizeInterval, saveSettings, settingsPath, skillsRoot, stateDir, type SyncSettings } from './config.ts';
+import { activateConfig, normalizeInterval, saveSettings, settingsPath, skillsRoot, stateDir, type SyncSettings } from './config.ts';
 
 export interface RuntimeState {
   version: 1;
@@ -59,7 +60,7 @@ export function appendAudit(dir: string, entry: AuditEntry): void {
     mkdirSync(dir, { recursive: true });
     const path = join(dir, 'audit.jsonl');
     if (existsSync(path) && statSync(path).size > AUDIT_MAX_BYTES) renameSync(path, `${path}.1`);
-    appendFileSync(path, `${JSON.stringify(entry)}\n`);
+    appendFileSync(path, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
   } catch {
     // 审计写不进去不应该影响工具本身
   }
@@ -83,7 +84,7 @@ export class HubRuntime {
     this.skillsDir = skillsRoot(config.platform, home);
     this.hostKeys = new HostKeyStore(join(this.dir, 'known_hosts.json'));
     this.loadState();
-    this.loadCachedBundle();
+    if (!config.syncKey.startsWith('activate_')) this.loadCachedBundle();
   }
 
   get config(): PluginConfig {
@@ -158,9 +159,10 @@ export class HubRuntime {
   }
 
   private async doSync(reason: string): Promise<SyncOutcome> {
-    const { endpoint, deviceId, syncKey } = this.cfg;
     this.state.lastAttemptAt = Date.now();
     try {
+      this.cfg = await activateConfig(this.cfg, this.home, true);
+      const { endpoint, deviceId, syncKey } = this.cfg;
       const manifest = await fetchManifest(endpoint, deviceId, syncKey);
       if (this.bundle && manifest.v === this.bundle.v) {
         // 版本没变，但上次技能落盘失败的话借这次补上
@@ -176,7 +178,7 @@ export class HubRuntime {
       // 先落盘再切换：中途失败时下次还能用旧的缓存
       mkdirSync(this.dir, { recursive: true });
       const tmp = join(this.dir, `bundle.sealed.${process.pid}.tmp`);
-      writeFileSync(tmp, sealed);
+      writeFileSync(tmp, sealed, { mode: 0o600 });
       renameSync(tmp, join(this.dir, 'bundle.sealed'));
       let materializeNote = '';
       try {
@@ -204,12 +206,13 @@ export class HubRuntime {
         counts,
       };
     } catch (err) {
-      const auth = err instanceof SyncAuthError;
+      const { endpoint, deviceId, syncKey } = this.cfg;
+      const auth = err instanceof SyncAuthError && err.status === 401;
       const reasonText = err instanceof Error ? err.message : String(err);
       this.state.lastError = auth ? `${reasonText}。请到平台的"导出与设备"里重置这台设备的凭证，然后重新导出插件。` : reasonText;
-      if (auth) this.stopAutoSync();
+      if (auth) this.discardCache();
       this.saveState();
-      if (!auth) {
+      if (!auth && !syncKey.startsWith('activate_')) {
         try {
           await sendAck(endpoint, deviceId, syncKey, { v: this.state.lastVersion ?? 0, status: 'error', message: reasonText.slice(0, 300) });
         } catch {
@@ -217,6 +220,30 @@ export class HubRuntime {
         }
       }
       return { status: 'error', message: this.state.lastError, version: this.state.lastVersion ?? undefined };
+    }
+  }
+
+  private discardCache(): void {
+    this.stopAutoSync();
+    this.bundle = null;
+    this.state.materializedVersion = null;
+    this.state.lastVersion = null;
+    try { rmSync(join(this.dir, 'bundle.sealed'), { force: true }); } catch {
+      this.state.lastError = '设备失效，请手动清理本机缓存后重新安装';
+    }
+  }
+
+  // 每次建连实时验证，网络失败也不回退到缓存。
+  async target<K extends 'ssh' | 'db'>(kind: K, id: string) {
+    try {
+      return await fetchTarget(this.cfg, kind, id);
+    } catch (err) {
+      if (err instanceof SyncAuthError && err.status === 401) {
+        this.state.lastError = '设备授权已失效，请重新导出安装';
+        this.discardCache();
+        this.saveState();
+      }
+      throw err;
     }
   }
 
@@ -257,7 +284,12 @@ export class HubRuntime {
     try {
       const path = join(this.dir, 'bundle.sealed');
       if (!existsSync(path)) return;
-      this.bundle = openPayload<SyncBundle>('bundle', this.cfg.deviceId, this.cfg.syncKey, new Uint8Array(readFileSync(path)));
+      const cached = openPayload<SyncBundle>('bundle', this.cfg.deviceId, this.cfg.syncKey, new Uint8Array(readFileSync(path)));
+      if (cached.sshHosts.some((h) => h.password || h.privateKey || h.passphrase) || cached.dbConnections.some((c) => c.password)) {
+        rmSync(path, { force: true });
+        return;
+      }
+      this.bundle = cached;
     } catch {
       this.bundle = null;
     }

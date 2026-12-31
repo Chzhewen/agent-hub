@@ -79,7 +79,7 @@ export function HostKeys() {
 
   return (
     <div>
-      <PageHeader title="主机指纹" description="平台第一次连上一台主机时会记下它的指纹，之后指纹变了就拒绝连接，防止被冒充。" />
+      <PageHeader title="主机指纹" description="指纹按账号分别保存。首次连接请核对目标身份，之后指纹发生变化时平台会拒绝连接。" />
       <Alert
         type="info"
         showIcon

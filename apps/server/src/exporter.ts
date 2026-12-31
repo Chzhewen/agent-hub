@@ -1,8 +1,7 @@
 /**
  * 把插件写到本机磁盘并打成 zip。
  * 目录布局：数据目录/plugins/<平台>/<设备 id>/{marketplace.json, agent-hub/, agent-hub.zip}
- * 同步凭证只可能出现在两个地方：开了自动同步的设备在 agent-hub/hub.config.json 里（随插件包走），
- * 没开的留在 数据目录/device-keys/<设备 id>.json（不进插件包，也不进市场目录），用来再次导出和查看绑定码。
+ * 仅写入限时、一次性的激活码，不接受长期设备密钥。
  */
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -36,8 +35,6 @@ export interface ExportDirs {
 export interface ExportResult {
   dirs: ExportDirs;
   bindCode: string;
-  /** 首次导出时才有：同步凭证只出现这一次。 */
-  syncKey: string | null;
   /** 插件包里有没有带同步配置。 */
   embedded: boolean;
   steps: string[];
@@ -74,8 +71,7 @@ export function readExportedSyncKey(dirs: ExportDirs): string | null {
 }
 
 /**
- * 导出。同步凭证的来源按优先级：调用方给的（刚创建或刚重置设备时）、磁盘上留存的（重新导出）。
- * 都没有就报 409，提示先重置凭证。
+ * 每次导出使用新的激活码，覆盖旧包。
  */
 export function exportPlugin(options: {
   local: boolean;
@@ -83,17 +79,15 @@ export function exportPlugin(options: {
   pluginBundlePath: string;
   publicEndpoint: string;
   device: Device;
-  syncKey: string | null;
+  syncKey: string;
 }): ExportResult {
   const { device } = options;
   if (!existsSync(options.pluginBundlePath)) {
     throw new HttpError(409, '插件程序还没有打包：在仓库根目录运行 pnpm build（或 pnpm dev）后再导出');
   }
   const dirs = exportDirs(options.dataDir, device.platform, device.id);
-  const syncKey = options.syncKey ?? readExportedSyncKey(dirs);
-  if (!syncKey) {
-    throw new HttpError(409, '找不到这台设备的同步凭证：请先重置凭证再导出');
-  }
+  const syncKey = options.syncKey;
+  if (!/^activate_[A-Za-z0-9_-]{43}$/.test(syncKey)) throw new HttpError(400, '仅允许导出一次性激活码');
   // 没开自动同步：插件包里不能带凭证。设备之前开过自动同步的话，把上一次留下的配置清掉
   if (!device.autoSync) rmSync(join(dirs.installDir, 'hub.config.json'), { force: true });
   const input: ExportInput = {
@@ -127,7 +121,6 @@ export function exportPlugin(options: {
   return {
     dirs,
     bindCode,
-    syncKey: options.syncKey,
     embedded: device.autoSync,
     steps: installSteps(device.platform, options.local ? dirs : null, input, bindCode),
   };

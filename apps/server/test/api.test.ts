@@ -1,3 +1,4 @@
+import { TOTP } from 'otpauth';
 /**
  * 接口集成测试：在进程内启动真实的服务，走 HTTP 调用。
  */
@@ -95,8 +96,8 @@ describe('登录', () => {
   it('连续失败会被限速', async () => {
     const saved = cookie;
     cookie = '';
-    for (let i = 0; i < 5; i++) await post('/api/auth/login', { username: 'admin', password: 'x' });
-    const limited = await post('/api/auth/login', { username: 'admin', password: 'secret-pass' });
+    for (let i = 0; i < 5; i++) await post('/api/auth/login', { username: 'not-a-user', password: 'x' });
+    const limited = await post('/api/auth/login', { username: 'not-a-user', password: 'secret-pass' });
     expect(limited.status).toBe(429);
     cookie = saved;
   });
@@ -239,21 +240,30 @@ describe('技能与知识', () => {
   });
 });
 
+async function activate(id: string, bindCode: string) {
+  const token = decodeBindCode(bindCode).k;
+  const redeem = () => call('POST', '/api/sync/' + id + '/activate', {}, { Authorization: 'Bearer ' + token });
+  expect(token).toMatch(/^activate_/);
+  const result = await redeem();
+  expect(result.status).toBe(200);
+  expect((await redeem()).status).toBe(401);
+  expect(result.body.syncKey).not.toBe(token);
+  return result.body.syncKey as string;
+}
+
 describe('设备、导出与同步', () => {
   let deviceId = '';
   let syncKey = '';
   let zipPath = '';
   let manualId = '';
 
-  it('创建设备返回一次性凭证', async () => {
+  it('创建设备默认没有授权，也不返回长期凭证', async () => {
     const res = await post('/api/devices', { name: '我的 ZCode', platform: 'zcode' });
     expect(res.status).toBe(201);
     deviceId = res.body.device.id;
-    syncKey = res.body.syncKey;
-    expect(syncKey).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(res.body.device).toMatchObject({ sshHostIds: [], dbConnectionIds: [] });
     expect(res.body.device).not.toHaveProperty('sync_key_hash');
-    // 列表里不出现凭证
-    expect(JSON.stringify((await get('/api/devices')).body)).not.toContain(syncKey);
+    expect(res.body).not.toHaveProperty('syncKey');
   });
 
   it('插件程序没打包时导出被拒绝并给出提示', async () => {
@@ -267,20 +277,21 @@ describe('设备、导出与同步', () => {
     await writeFile(pluginBundlePath, '// fake plugin bundle\n');
     const res = await post(`/api/devices/${deviceId}/export`, { syncKey });
     expect(res.status).toBe(200);
-    expect(res.body.syncKey).toBe(syncKey);
+    expect(res.body).not.toHaveProperty('syncKey');
     expect(res.body.steps[0]).toContain(res.body.dirs.marketDir);
     const config = JSON.parse(readFileSync(join(res.body.dirs.installDir, 'hub.config.json'), 'utf8'));
-    expect(config).toMatchObject({ endpoint: 'http://127.0.0.1:9999', deviceId, syncKey, platform: 'zcode', intervalSec: 300, autoSync: true });
+    expect(config).toMatchObject({ endpoint: 'http://127.0.0.1:9999', deviceId, syncKey: expect.stringMatching(/^activate_/), platform: 'zcode', intervalSec: 300, autoSync: true });
     expect(existsSync(join(res.body.dirs.installDir, '.zcode-plugin/plugin.json'))).toBe(true);
     expect(existsSync(join(res.body.dirs.installDir, 'dist/server.mjs'))).toBe(true);
     expect(JSON.parse(readFileSync(join(res.body.dirs.marketDir, 'marketplace.json'), 'utf8')).plugins[0].name).toBe('agent-hub');
     zipPath = res.body.dirs.zipPath;
     expect(readFileSync(zipPath).subarray(0, 2).toString('latin1')).toBe('PK');
 
-    // 再导出一次不需要带凭证：从磁盘上的配置里取
+    // 新导出使上一份安装包失效
     const again = await post(`/api/devices/${deviceId}/export`);
     expect(again.status).toBe(200);
-    expect(again.body.syncKey).toBeNull();
+    expect(again.body).not.toHaveProperty('syncKey');
+    expect((await call('POST', '/api/sync/' + deviceId + '/activate', {}, { Authorization: 'Bearer ' + config.syncKey })).status).toBe(401);
 
     const download = await callRaw(`/api/devices/${deviceId}/download`);
     expect(download.status).toBe(200);
@@ -324,8 +335,8 @@ describe('设备、导出与同步', () => {
   it('没开自动同步的设备：插件包里不带凭证，凭证留在导出目录，可再次查看绑定码', async () => {
     const created = await post('/api/devices', { name: '手动同步', platform: 'codex', autoSync: false, intervalSec: 600 });
     manualId = created.body.device.id;
-    const manualKey = created.body.syncKey as string;
-    const res = await post(`/api/devices/${manualId}/export`, { syncKey: manualKey });
+    const res = await post('/api/devices/' + manualId + '/export');
+    const manualKey = decodeBindCode(res.body.bindCode).k;
     expect(res.status).toBe(200);
     expect(res.body.embedded).toBe(false);
     expect(existsSync(join(res.body.dirs.installDir, 'hub.config.json'))).toBe(false);
@@ -344,9 +355,11 @@ describe('设备、导出与同步', () => {
     expect((await post(`/api/devices/${manualId}/export`)).status).toBe(200);
     const code = await get(`/api/devices/${manualId}/bind-code`);
     expect(code.status).toBe(200);
-    expect(decodeBindCode(code.body.bindCode)).toMatchObject({ k: manualKey, a: false });
-    // 开了自动同步的设备也能查看绑定码（凭证取自插件配置）
-    expect(decodeBindCode((await get(`/api/devices/${deviceId}/bind-code`)).body.bindCode).k).toBe(syncKey);
+    expect(decodeBindCode(code.body.bindCode)).toMatchObject({ k: expect.not.stringMatching(manualKey), a: false });
+    const bind = await get('/api/devices/' + deviceId + '/bind-code');
+    syncKey = await activate(deviceId, bind.body.bindCode);
+    expect((await callRaw('/api/devices/' + deviceId + '/download')).status).toBe(409);
+    expect((await get('/api/devices/' + deviceId + '/bind-code')).status).toBe(409);
   });
 
   it('同步清单：凭证不对 401；正确时返回加密信封', async () => {
@@ -360,9 +373,24 @@ describe('设备、导出与同步', () => {
     expect(openPayload<SyncManifest>('manifest', deviceId, syncKey, manifest.bytes).counts).toEqual({ sshHosts: 0, dbConnections: 0, skills: 0, knowledge: 1 });
   });
 
-  it('同步包里有主机与连接（含凭证），但响应体里没有明文', async () => {
+  it('同步包不含凭证，默认拒绝访问，授权后仅允许获取对应的连接', async () => {
     const host = (await post('/api/ssh-hosts', { alias: 'build', host: '10.0.0.10', user: 'deploy', password: 'top-secret-ssh' })).body as SshHost;
-    await post('/api/db-connections', { name: 'orders', engine: 'mysql', host: 'db', port: 3306, database: 'orders', user: 'ro', password: 'top-secret-db' });
+    const conn = await post('/api/db-connections', { name: 'orders', engine: 'mysql', host: 'db', port: 3306, database: 'orders', user: 'ro', password: 'top-secret-db' });
+    const route = '/api/sync/' + deviceId;
+    const headers = { Authorization: 'Bearer ' + syncKey };
+    const denied = openPayload<SyncBundle>('bundle', deviceId, syncKey, (await callRaw(route + '/bundle', headers)).bytes);
+    expect(denied).toMatchObject({ sshHosts: [], dbConnections: [], schemas: {} });
+    expect((await call('POST', route + '/target', { kind: 'ssh', id: host.id }, headers)).status).toBe(403);
+    const settings = { autoSync: true, intervalSec: 300, dbConnectionIds: [conn.body.id] };
+    expect((await put('/api/devices/' + deviceId, { ...settings, sshHostIds: ['other'] })).status).toBe(403);
+    expect((await put('/api/devices/' + deviceId, { ...settings, sshHostIds: [host.id] })).status).toBe(200);
+    const response = await fetch(base + route + '/target', { method: 'POST', headers, body: JSON.stringify({ kind: 'ssh', id: host.id }) });
+    const target = openPayload('target', deviceId, syncKey, new Uint8Array(await response.arrayBuffer()));
+    expect(target).toMatchObject({ id: host.id, password: 'top-secret-ssh' });
+    const events = await get('/api/security/events');
+    expect(events.text).toContain('获取 SSH 连接凭证');
+    expect(events.text).not.toContain('top-secret-ssh');
+    expect(events.text).not.toContain(syncKey);
 
     const raw = await callRaw(`/api/sync/${deviceId}/bundle`, { Authorization: `Bearer ${syncKey}` });
     const asText = Buffer.from(raw.bytes).toString('latin1');
@@ -370,8 +398,10 @@ describe('设备、导出与同步', () => {
     expect(asText).not.toContain('top-secret-db');
 
     const bundle = openPayload<SyncBundle>('bundle', deviceId, syncKey, raw.bytes);
-    expect(bundle.sshHosts[0]).toMatchObject({ id: host.id, alias: 'build', password: 'top-secret-ssh' });
-    expect(bundle.dbConnections[0]).toMatchObject({ name: 'orders', password: 'top-secret-db' });
+    expect(bundle.sshHosts[0]).toMatchObject({ id: host.id, alias: 'build' });
+    expect(bundle.sshHosts[0]).not.toHaveProperty('password');
+    expect(bundle.dbConnections[0]).toMatchObject({ name: 'orders' });
+    expect(bundle.dbConnections[0]).not.toHaveProperty('password');
     expect(bundle.skills).toEqual([]);
     expect(bundle.schemas).toEqual({});
 
@@ -404,18 +434,16 @@ describe('设备、导出与同步', () => {
     expect((await post(`/api/devices/${deviceId}/export`)).status).toBe(409);
 
     const rotated = await post(`/api/devices/${deviceId}/rotate`);
-    const newKey = rotated.body.syncKey as string;
-    expect(newKey).not.toBe(syncKey);
+    expect(rotated.body).not.toHaveProperty('syncKey');
     expect(rotated.body.device.revokedAt).toBeNull();
-    expect((await callRaw(`/api/sync/${deviceId}/manifest`, { Authorization: `Bearer ${syncKey}` })).status).toBe(401);
-    expect((await callRaw(`/api/sync/${deviceId}/manifest`, { Authorization: `Bearer ${newKey}` })).status).toBe(200);
-    // 磁盘上带旧凭证的配置已清掉，必须带着新凭证重新导出
+    expect((await callRaw('/api/sync/' + deviceId + '/manifest', { Authorization: 'Bearer ' + syncKey })).status).toBe(401);
     expect(existsSync(join(dataDir, 'plugins', 'zcode', deviceId, 'agent-hub', 'hub.config.json'))).toBe(false);
-    expect((await post(`/api/devices/${deviceId}/export`)).status).toBe(409);
-    expect((await post(`/api/devices/${deviceId}/export`, { syncKey: newKey })).status).toBe(200);
-    expect(readFileSync(join(dataDir, 'plugins', 'zcode', deviceId, 'agent-hub', 'hub.config.json'), 'utf8')).toContain(newKey);
-    // 重新导出后可以查看新凭证的绑定码；手动同步那台设备重置后留存文件被清掉，要重新导出才能再看
-    expect(decodeBindCode((await get(`/api/devices/${deviceId}/bind-code`)).body.bindCode).k).toBe(newKey);
+    const exported = await post('/api/devices/' + deviceId + '/export');
+    const newKey = await activate(deviceId, exported.body.bindCode);
+    expect(newKey).not.toBe(syncKey);
+    expect((await callRaw('/api/sync/' + deviceId + '/manifest', { Authorization: 'Bearer ' + newKey })).status).toBe(200);
+    expect(readFileSync(join(dataDir, 'plugins', 'zcode', deviceId, 'agent-hub', 'hub.config.json'), 'utf8')).not.toContain(newKey);
+    syncKey = newKey;
     const manualKeyFile = join(dataDir, 'device-keys', `${manualId}.json`);
     expect(existsSync(manualKeyFile)).toBe(true);
     expect((await post(`/api/devices/${manualId}/rotate`)).status).toBe(200);
@@ -427,8 +455,7 @@ describe('设备、导出与同步', () => {
   it('删除设备：记录、导出的插件包一起删除，凭证随之作废，之后哪里都找不到它', async () => {
     const marketDir = exportDirs(dataDir, 'zcode', deviceId).marketDir;
     expect(existsSync(join(marketDir, 'marketplace.json'))).toBe(true);
-    const currentKey = decodeBindCode((await get(`/api/devices/${deviceId}/bind-code`)).body.bindCode).k;
-
+    const currentKey = syncKey;
     expect((await del('/api/devices/dev_nope')).status).toBe(404);
     expect((await del(`/api/devices/${deviceId}`)).body).toEqual({ ok: true });
     expect(existsSync(marketDir)).toBe(false);
@@ -577,9 +604,11 @@ describe('导入技能', () => {
   it('同步包里带着附属文件的内容，插件拿到就能落盘', async () => {
     const device = await post('/api/devices', { name: '导入测试', platform: 'zcode', autoSync: true, intervalSec: 300 });
     expect(device.status).toBe(201);
-    const raw = await callRaw(`/api/sync/${device.body.device.id}/bundle`, { Authorization: `Bearer ${device.body.syncKey}` });
+    const exported = await post('/api/devices/' + device.body.device.id + '/export');
+    const key = await activate(device.body.device.id, exported.body.bindCode);
+    const raw = await callRaw(`/api/sync/${device.body.device.id}/bundle`, { Authorization: `Bearer ${key}` });
     expect(raw.status).toBe(200);
-    const bundle = openPayload<SyncBundle>('bundle', device.body.device.id, device.body.syncKey, raw.bytes);
+    const bundle = openPayload<SyncBundle>('bundle', device.body.device.id, key, raw.bytes);
     const release = bundle.skills.find((s) => s.name === 'release-checklist')!;
     expect(release.body).toBe('# 新正文');
     expect(release.files).toEqual([{ path: 'references/steps.md', encoding: 'utf8', data: '# 步骤\n' }]);
@@ -695,6 +724,37 @@ describe('其它', () => {
     config.allowLocalImport = false;
   });
 
+  it('敏感操作验证过期后暂停，只有重新验证密码后才能继续', async () => {
+    const writer = new DatabaseSync(join(dataDir, 'hub.db'));
+    writer.exec('UPDATE sessions SET verified_at=0');
+    writer.close();
+    expect((await post('/api/devices', {})).status).toBe(428);
+    expect((await post('/api/auth/verify', { password: 'wrong' })).status).toBe(403);
+    expect((await post('/api/auth/verify', { password: 'secret-pass' })).status).toBe(200);
+    expect((await post('/api/devices', {})).status).toBe(400);
+  });
+
+  it('两步验证要求动态码，拒绝重复使用并允许一次恢复', async () => {
+    const login = { username: 'admin', password: 'secret-pass' };
+    const setup = await post('/api/auth/totp/setup', login);
+    expect(setup.status).toBe(200);
+    const totp = new TOTP({ secret: setup.body.seed });
+    const otp = totp.generate({ timestamp: Date.now() - 30_000 });
+    expect((await post('/api/auth/totp/enable', { ...login, otp })).status).toBe(200);
+    expect((await get('/api/auth/totp')).body.enabled).toBe(true);
+    expect((await post('/api/auth/login', login)).status).toBe(401);
+    expect((await post('/api/auth/login', { ...login, otp })).status).toBe(401);
+    const fresh = totp.generate();
+    expect((await post('/api/auth/login', { ...login, otp: fresh })).status).toBe(200);
+    expect((await post('/api/auth/login', { ...login, otp: fresh })).status).toBe(401);
+    expect((await post('/api/auth/login', { ...login, otp: setup.body.recovery })).status).toBe(200);
+    expect((await get('/api/auth/totp')).body.enabled).toBe(false);
+    expect((await post('/api/auth/login', { ...login, otp: setup.body.recovery })).status).toBe(401);
+    const events = (await get('/api/security/events')).text;
+    expect(events).not.toContain(setup.body.recovery);
+    expect(events).not.toContain(setup.body.seed);
+  });
+
   it('退出登录后接口再次 401', async () => {
     expect((await post('/api/auth/logout')).body).toEqual({ ok: true });
     expect((await get('/api/overview')).status).toBe(401);
@@ -703,8 +763,6 @@ describe('其它', () => {
 
 describe('用户管理', () => {
   // 这一组要几个账号轮流登录，不能用上面那个全局的 cookie（它已经退出了）。
-  // 登录限速按来源计数，上面的用例已经把默认来源挡了 30 秒：这里单独用一个来源。
-  const SOURCE = 'users-test';
   const user = { name: 'zhang.san', password: 'user-pass-1' };
   let adminCookie = '';
   let userCookie = '';
@@ -713,7 +771,7 @@ describe('用户管理', () => {
   async function loginAs(username: string, password: string) {
     const res = await fetch(base + '/api/auth/login', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-forwarded-for': SOURCE },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username, password }),
     });
     const setCookie = res.headers.get('set-cookie');
@@ -829,8 +887,9 @@ describe('用户管理', () => {
     expect((await as(userCookie, 'POST', '/api/knowledge', { name: 'user-a-notes', description: '用户自己的知识', format: 'markdown', content: 'x' })).status).toBe(201);
     const createdDevice = await as(userCookie, 'POST', '/api/devices', { name: 'A 的插件', platform: 'zcode', autoSync: true, intervalSec: 300 });
     const deviceId = createdDevice.body.device.id as string;
-    const syncKey = createdDevice.body.syncKey as string;
-    expect((await as(userCookie, 'POST', `/api/devices/${deviceId}/export`, { syncKey })).status).toBe(200);
+    const exported = await as(userCookie, 'POST', '/api/devices/' + deviceId + '/export');
+    expect(exported.status).toBe(200);
+    const syncKey = await activate(deviceId, exported.body.bindCode);
     expect((await as(adminCookie, 'GET', `/api/devices/${deviceId}/download?format=skill`)).status).toBe(404);
     const marketDir = join(dataDir, 'plugins', 'zcode', deviceId);
     expect(existsSync(marketDir)).toBe(true);

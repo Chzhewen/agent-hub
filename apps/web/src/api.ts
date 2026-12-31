@@ -1,4 +1,10 @@
 /** 调用平台接口。登录靠 cookie，所以每次请求都带凭据；收到 401 时通知外层跳回登录页。 */
+let confirmPassword: (() => Promise<void>) | undefined;
+let verification: Promise<void> | undefined;
+export function setPasswordCheck(check?: () => Promise<void>) {
+  confirmPassword = check;
+}
+
 export class ApiError extends Error {
   readonly status: number;
 
@@ -11,7 +17,7 @@ export class ApiError extends Error {
 
 export const UNAUTHORIZED_EVENT = 'hub:unauthorized';
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function request<T>(method: string, path: string, body?: unknown, retry = true): Promise<T> {
   const res = await fetch(path, {
     method,
     credentials: 'same-origin',
@@ -24,6 +30,11 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     data = text ? JSON.parse(text) : null;
   } catch {
     data = null;
+  }
+  if (res.status === 428 && retry && confirmPassword) {
+    verification ??= confirmPassword().finally(() => { verification = undefined; });
+    await verification;
+    return request<T>(method, path, body, false);
   }
   if (!res.ok) {
     if (res.status === 401 && path !== '/api/auth/login') window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));

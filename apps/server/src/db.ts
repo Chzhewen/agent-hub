@@ -95,6 +95,31 @@ CREATE TABLE IF NOT EXISTS knowledge (
   UNIQUE (account_id, name)
 );
 
+CREATE TABLE IF NOT EXISTS account_totp (
+  account_id TEXT PRIMARY KEY,
+  secret_id TEXT NOT NULL,
+  recovery_hash TEXT NOT NULL,
+  pending_session TEXT,
+  expires_at INTEGER,
+  last_counter INTEGER
+);
+CREATE TABLE IF NOT EXISTS account_host_keys (
+  account_id TEXT NOT NULL,
+  host TEXT NOT NULL,
+  port INTEGER NOT NULL,
+  fingerprint TEXT NOT NULL,
+  PRIMARY KEY(account_id,host,port)
+);
+CREATE TABLE IF NOT EXISTS migrations (name TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS security_events (
+  seq INTEGER PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS security_events_owner ON security_events(account_id,seq);
+
 CREATE TABLE IF NOT EXISTS devices (
   id TEXT PRIMARY KEY,
   account_id TEXT NOT NULL,
@@ -127,6 +152,12 @@ export class Db {
     for (const [table, column, definition] of [
       ['skills', 'files', 'TEXT'],
       ['devices', 'last_heartbeat_at', 'INTEGER'],
+      ['devices', 'ssh_ids', 'TEXT'],
+      ['devices', 'db_ids', 'TEXT'],
+      ['devices', 'activation_hash', 'TEXT'],
+      ['devices', 'activation_expires', 'INTEGER'],
+      ['devices', 'activated_at', 'INTEGER'],
+      ['sessions', 'verified_at', 'INTEGER NOT NULL DEFAULT 0'],
     ] as const) {
       const columns = this.sqlite.prepare(`SELECT name FROM pragma_table_info('${table}')`).all() as Array<{ name: string }>;
       if (!columns.some((c) => c.name === column)) this.sqlite.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);

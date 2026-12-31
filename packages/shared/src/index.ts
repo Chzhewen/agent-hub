@@ -314,7 +314,15 @@ export const SYNC_DEFAULT_INTERVAL_SEC = 300;
 export const SYNC_MIN_INTERVAL_SEC = 30;
 
 /** 一个导出的插件对应一台设备；同步凭证只读、可撤销。 */
-export interface Device {
+/** null 明确授权全部（含未来新增），空数组不授权任何目标。 */
+export const deviceScopeSchema = z.object({
+  sshHostIds: z.array(z.string().min(1).max(64)).max(5000).nullable().default([]),
+  dbConnectionIds: z.array(z.string().min(1).max(64)).max(5000).nullable().default([]),
+});
+export type DeviceScope = z.output<typeof deviceScopeSchema>;
+
+export interface Device extends DeviceScope {
+  activatedAt: number | null;
   id: string;
   name: string;
   platform: Platform;
@@ -328,7 +336,7 @@ export interface Device {
   revokedAt: number | null;
 }
 
-export const deviceInputSchema = z.object({
+export const deviceInputSchema = deviceScopeSchema.extend({
   name: z.string().trim().min(1).max(64),
   platform: z.enum(PLATFORMS),
   intervalSec: z.number().int().min(SYNC_MIN_INTERVAL_SEC).max(86_400).default(SYNC_DEFAULT_INTERVAL_SEC),
@@ -342,7 +350,7 @@ export interface SyncManifest {
   counts: { sshHosts: number; dbConnections: number; skills: number; knowledge: number };
 }
 
-/** 同步包：能力的完整快照，含凭证明文，只在加密信封里传输。 */
+/** 同步快照只包含授权目标的元数据。连接时单独请求带凭证的目标。 */
 export interface SyncBundle {
   v: number;
   serverTime: number;

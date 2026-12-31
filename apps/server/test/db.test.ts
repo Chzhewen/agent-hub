@@ -74,15 +74,65 @@ describe('数据库升级', () => {
 
     const db = new Db(file);
     db.migrate();
-    expect(columnsOf(db, 'devices')).toEqual(['id', 'account_id', 'name', 'platform', 'sync_key_hash', 'interval_sec', 'auto_sync', 'created_at', 'last_sync_at', 'last_version', 'revoked_at', 'last_heartbeat_at']);
+    expect(columnsOf(db, 'devices')).toEqual(['id', 'account_id', 'name', 'platform', 'sync_key_hash', 'interval_sec', 'auto_sync', 'created_at', 'last_sync_at', 'last_version', 'revoked_at', 'last_heartbeat_at', 'ssh_ids', 'db_ids', 'activation_hash', 'activation_expires', 'activated_at']);
     const store = new Store(db, new SecretBox(null, dir, () => {}));
     expect(store.listDevices('a1')).toEqual([
-      { id: 'dev_old', name: '旧设备', platform: 'zcode', intervalSec: 300, autoSync: true, createdAt: 1, lastSyncAt: 123, lastVersion: 7, lastHeartbeatAt: null, revokedAt: null },
+      { id: 'dev_old', name: '旧设备', platform: 'zcode', intervalSec: 300, autoSync: true, createdAt: 1, lastSyncAt: 123, lastVersion: 7, lastHeartbeatAt: null, revokedAt: null, sshHostIds: null, dbConnectionIds: null, activatedAt: null },
     ]);
+    db.migrate();
+    expect(store.getDevice('a1', 'dev_old')?.activatedAt).toBeNull();
     // 记一次心跳：只动心跳，不动上一次同步的时间和版本
     store.recordHeartbeat('dev_old');
     expect(store.getDevice('a1', 'dev_old')).toMatchObject({ lastSyncAt: 123, lastVersion: 7 });
     expect(store.getDevice('a1', 'dev_old')!.lastHeartbeatAt).toBeGreaterThan(0);
+    db.close();
+  });
+
+  it('主机指纹按账号隔离，只迁移旧账号拥有的主机，不重复导入已清除的指纹', () => {
+    const db = new Db(':memory:');
+    db.migrate();
+    const store = new Store(db, new SecretBox(null, dir, () => {}));
+    const a = store.createAccount('alpha', 'unused').id;
+    const b = store.createAccount('beta', 'unused').id;
+    db.run('INSERT INTO ssh_hosts(id, account_id, alias, data, created_at, updated_at) VALUES(?,?,?,?,0,0)',
+      'ssh1', a, 'build', JSON.stringify({ host: 'example.org', port: 22 }));
+    db.run("INSERT INTO devices(id,account_id,name,platform,sync_key_hash,interval_sec,auto_sync,created_at) VALUES('dev1', ?, 'old', 'codex', 'hash', 300, 1, 0)", a);
+    const legacy = () => ({ 'example.org:22': 'key-a', 'unknown:22': 'other' });
+    store.migrateHostKeys(legacy);
+    expect(store.hostKeys(a)).toHaveLength(1);
+    expect(store.getDevice(a, 'dev1')).toMatchObject({ sshHostIds: ['ssh1'], dbConnectionIds: [] });
+    expect(store.hostKeys(b)).toEqual([]);
+    expect(store.checkHostKey(a, 'example.org', 22, 'key-b').ok).toBe(false);
+    expect(store.checkHostKey(b, 'example.org', 22, 'key-b').ok).toBe(true);
+    store.forgetHostKey(b, 'example.org', 22);
+    expect(store.hostKeys(a)[0]?.fingerprint).toBe('key-a');
+    store.forgetHostKey(a, 'example.org', 22);
+    store.migrateHostKeys(legacy);
+    expect(store.hostKeys(a)).toEqual([]);
+    db.close();
+  });
+
+  it('激活码限时、单次、绑定到设备，撤销后不能再激活', () => {
+    const db = new Db(':memory:');
+    db.migrate();
+    const store = new Store(db, new SecretBox(null, dir, () => {}));
+    const id = store.createAccount('owner', 'unused').id;
+    const { device } = store.createDevice(id, { name: 'test', platform: 'codex', intervalSec: 300, autoSync: true, sshHostIds: [], dbConnectionIds: [] });
+    const expired = store.issueActivation(id, device.id);
+    db.run('UPDATE devices SET activation_expires=0');
+    expect(() => store.activate(device.id, expired)).toThrow();
+    const pending = store.issueActivation(id, device.id);
+    expect(() => store.activate('dev_other', pending)).toThrow();
+    const key = store.activate(device.id, pending);
+    expect(() => store.activate(device.id, pending)).toThrow();
+    const next = store.issueActivation(id, device.id);
+    expect(store.deviceByKey(device.id, key)).toBeDefined();
+    const replacement = store.activate(device.id, next);
+    expect(store.deviceByKey(device.id, key)).toBeUndefined();
+    const blocked = store.issueActivation(id, device.id);
+    store.revokeDevice(id, device.id);
+    expect(store.deviceByKey(device.id, replacement)).toBeUndefined();
+    expect(() => store.activate(device.id, blocked)).toThrow();
     db.close();
   });
 

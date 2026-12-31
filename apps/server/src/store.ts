@@ -10,6 +10,7 @@ import {
   type DbConnectionInputValidated,
   type DbSchema,
   type Device,
+  type DeviceScope,
   type Knowledge,
   type KnowledgeInputValidated,
   type Platform,
@@ -22,6 +23,7 @@ import {
   type SyncBundle,
   type TestResult,
 } from '@hub/shared';
+import { Secret, TOTP } from 'otpauth';
 import { randomKeyBytes, sha256Hex, syncKeyHash, toBase64Url } from '@hub/core';
 import type { Db, SqlRow } from './db.ts';
 import type { SecretBox } from './secretbox.ts';
@@ -63,6 +65,9 @@ interface ConnectionRow extends ResourceRow {
 }
 
 interface DeviceRow {
+  ssh_ids: string | null;
+  db_ids: string | null;
+  activated_at: number | null;
   id: string;
   account_id: string;
   name: string;
@@ -181,7 +186,74 @@ export class Store {
   }
 
   createSession(accountId: string, token: string, ttlMs: number): void {
-    this.db.run('INSERT INTO sessions (id, account_id, expires_at) VALUES (?, ?, ?)', sha256Hex(token), accountId, Date.now() + ttlMs);
+    this.db.run('INSERT INTO sessions (id, account_id, expires_at, verified_at) VALUES (?, ?, ?, ?)', sha256Hex(token), accountId, Date.now() + ttlMs, Date.now());
+  }
+
+  hasTotp(id: string): boolean {
+    return !!this.db.get('SELECT 1 FROM account_totp WHERE account_id=? AND pending_session IS NULL', id);
+  }
+
+  beginTotp(id: string, session: string) {
+    return this.db.transaction(() => {
+      if (this.hasTotp(id)) throw new StoreError('已启用动态验证码', 409);
+      this.removeTotp(id);
+      const seed = new Secret({ size: 20 }).base32;
+      const recovery = toBase64Url(randomKeyBytes());
+      const secretId = this.putSecret(id, seed);
+      this.db.run('INSERT INTO account_totp(account_id,secret_id,recovery_hash,pending_session,expires_at) VALUES (?,?,?,?,?)',
+        id, secretId, sha256Hex(recovery), sha256Hex(session), Date.now() + 600_000);
+      return { seed, recovery };
+    });
+  }
+
+  removeTotp(id: string): void {
+    const row = this.db.get<{ secret_id: string }>('SELECT secret_id FROM account_totp WHERE account_id=?', id);
+    if (row) {
+      this.db.run('DELETE FROM account_totp WHERE account_id=?', id);
+      this.deleteSecret(row.secret_id);
+    }
+  }
+
+  verifyTotp(id: string, token: string, enrollmentSession?: string): boolean {
+    const row = this.db.get<{
+      secret_id: string; pending_session: string | null; expires_at: number | null;
+      last_counter: number | null; recovery_hash: string;
+    }>('SELECT * FROM account_totp WHERE account_id=?', id);
+    if (!row || row.pending_session !== (enrollmentSession ? sha256Hex(enrollmentSession) : null)) return false;
+    const timestamp = Date.now();
+    if (row.expires_at !== null && row.expires_at <= timestamp) return false;
+    if (!enrollmentSession && sha256Hex(token) === row.recovery_hash) {
+      this.db.transaction(() => {
+        this.removeTotp(id);
+        this.deleteSessionsOf(id);
+        this.audit(id, '已用恢复码解除两步验证');
+      });
+      return true;
+    }
+    if (!/^\d{6}$/.test(token)) return false;
+    const otp = new TOTP({ secret: this.secretText(id, row.secret_id)! });
+    const delta = otp.validate({ token, timestamp, window: 1, afterCounter: row.last_counter });
+    if (delta === null) return false;
+    const counter = TOTP.counter({ timestamp }) + delta;
+    return this.db.run('UPDATE account_totp SET pending_session=NULL, expires_at=NULL, last_counter=? WHERE account_id=? AND (last_counter IS NULL OR last_counter < ?)',
+      counter, id, counter).changes === 1;
+  }
+
+  recentlyVerified(token: string): boolean {
+    return !!this.db.get('SELECT 1 FROM sessions WHERE id = ? AND verified_at > ?', sha256Hex(token), Date.now() - 10 * 60_000);
+  }
+
+  verifySession(token: string): void {
+    this.db.run('UPDATE sessions SET verified_at = ? WHERE id = ?', Date.now(), sha256Hex(token));
+  }
+
+  audit(accountId: string, action: string, target = ''): void {
+    this.db.run('INSERT INTO security_events(account_id,action,target,created_at) VALUES(?,?,?,?)', accountId, action, target, Date.now());
+    this.db.run('DELETE FROM security_events WHERE account_id = ? AND seq <= (SELECT seq FROM security_events WHERE account_id = ? ORDER BY seq DESC LIMIT 1 OFFSET 10000)', accountId, accountId);
+  }
+
+  securityEvents(accountId: string) {
+    return this.db.all('SELECT seq, action, target, created_at AS at FROM security_events WHERE account_id = ? ORDER BY seq DESC LIMIT 100', accountId);
   }
 
   accountForSession(token: string): string | undefined {
@@ -220,7 +292,7 @@ export class Store {
         accountId,
         accountId,
       );
-      for (const table of ['ssh_hosts', 'db_connections', 'skills', 'knowledge', 'devices', 'sessions']) {
+      for (const table of ['account_totp', 'account_host_keys', 'security_events', 'ssh_hosts', 'db_connections', 'skills', 'knowledge', 'devices', 'sessions']) {
         this.db.run(`DELETE FROM ${table} WHERE account_id = ?`, accountId);
       }
       this.db.run('DELETE FROM accounts WHERE id = ?', accountId);
@@ -235,8 +307,8 @@ export class Store {
     return id;
   }
 
-  private secretText(id: string): string | null {
-    const row = this.db.get<{ ciphertext: string }>('SELECT ciphertext FROM secrets WHERE id = ?', id);
+  private secretText(accountId: string, id: string): string | null {
+    const row = this.db.get<{ ciphertext: string }>('SELECT ciphertext FROM secrets WHERE account_id = ? AND id = ?', accountId, id);
     return row ? this.secrets.unseal(id, row.ciphertext) : null;
   }
 
@@ -245,6 +317,49 @@ export class Store {
   }
 
   // ---------- SSH 主机 ----------
+
+  migrateHostKeys(legacy: () => Record<string, string>): void {
+    this.db.transaction(() => {
+      if (!this.db.run("INSERT OR IGNORE INTO migrations(name) VALUES('account_host_keys')").changes) return;
+      const pins = legacy();
+      for (const account of this.listAccounts()) {
+        // 冻结既有设备可访问的目标清单，避免自动扩大到将来新增的主机和数据库。
+        const hosts = this.listSshHosts(account.id);
+        const dbs = this.listDbConnections(account.id);
+        this.db.run('UPDATE devices SET ssh_ids = COALESCE(ssh_ids, ?), db_ids = COALESCE(db_ids, ?) WHERE account_id = ?',
+          JSON.stringify(hosts.map((h) => h.id)), JSON.stringify(dbs.map((d) => d.id)), account.id);
+        for (const { host, port } of hosts) {
+          const fingerprint = pins[host.toLowerCase() + ':' + port];
+          if (fingerprint) this.checkHostKey(account.id, host, port, fingerprint);
+        }
+      }
+      // 使旧设备下次同步时也能替换包含凭证的快照。
+      this.db.run('UPDATE accounts SET capability_version = capability_version + 1');
+    });
+  }
+
+  checkHostKey(accountId: string, host: string, port: number, fingerprint: string) {
+    const key = [accountId, host.toLowerCase(), port];
+    const { changes } = this.db.run('INSERT OR IGNORE INTO account_host_keys VALUES (?,?,?,?)', ...key, fingerprint);
+    const known = changes === 0;
+    const ok = this.db.get<{ fingerprint: string }>('SELECT fingerprint FROM account_host_keys WHERE account_id=? AND host=? AND port=?', ...key)?.fingerprint === fingerprint;
+    return { ok, known, changed: !ok, fingerprint };
+  }
+
+  hostKeys(accountId: string) {
+    return this.db.all('SELECT host, port, fingerprint FROM account_host_keys WHERE account_id=? ORDER BY host,port', accountId);
+  }
+
+  forgetHostKey(accountId: string, host: string, port: number) {
+    this.db.run('DELETE FROM account_host_keys WHERE account_id=? AND host=? AND port=?', accountId, host.toLowerCase(), port);
+    this.audit(accountId, '清除主机指纹');
+  }
+
+  private patchData(table: 'ssh_hosts' | 'db_connections', id: string, patch: Data): void {
+    const row = this.db.get<{ data: string }>(`SELECT data FROM ${table} WHERE id = ?`, id);
+    if (!row) throw new StoreError('记录不存在', 404);
+    this.db.run(`UPDATE ${table} SET data = ? WHERE id = ?`, JSON.stringify({ ...parse<Data>(row.data), ...patch }), id);
+  }
 
   private toHost(row: HostRow): SshHost {
     const data = parse<Data>(row.data);
@@ -324,16 +439,9 @@ export class Store {
   sshSecret(accountId: string, id: string): SshSecret | null {
     const row = this.needHostRow(accountId, id);
     if (!row.secret_id) return null;
-    const text = this.secretText(row.secret_id);
+    const text = this.secretText(accountId, row.secret_id);
     if (text === null) return null;
     return parse<Data>(row.data).authKind === 'key' ? parse<SshSecret>(text) : { password: text };
-  }
-
-  sshHostsForSync(accountId: string): SyncBundle['sshHosts'] {
-    return this.listSshHosts(accountId).map((host) => {
-      const secret = this.sshSecret(accountId, host.id);
-      return secret ? { ...host, ...secret } : { ...host };
-    });
   }
 
   recordSshTest(accountId: string, id: string, result: TestResult): SshHost {
@@ -443,14 +551,7 @@ export class Store {
   /** 含明文，只能在服务端内部用于建连。 */
   dbSecret(accountId: string, id: string): string | null {
     const row = this.needConnectionRow(accountId, id);
-    return row.secret_id ? this.secretText(row.secret_id) : null;
-  }
-
-  dbConnectionsForSync(accountId: string): SyncBundle['dbConnections'] {
-    return this.listDbConnections(accountId).map((conn) => {
-      const password = this.dbSecret(accountId, conn.id);
-      return password ? { ...conn, password } : { ...conn };
-    });
+    return row.secret_id ? this.secretText(accountId, row.secret_id) : null;
   }
 
   recordDbTest(accountId: string, id: string, result: TestResult): DbConnection {
@@ -532,9 +633,9 @@ export class Store {
   }
 
   /** 已采集的表结构（带人工标注），key 为连接 id；给同步包用。 */
-  schemasForSync(accountId: string): Record<string, DbSchema> {
+  schemasForSync(accountId: string, connections: DbConnection[]): Record<string, DbSchema> {
     const out: Record<string, DbSchema> = {};
-    for (const conn of this.listDbConnections(accountId)) {
+    for (const conn of connections) {
       const schema = this.schema(accountId, conn.id);
       if (schema) out[conn.id] = schema;
     }
@@ -699,6 +800,9 @@ export class Store {
       lastVersion: row.last_version,
       lastHeartbeatAt: row.last_heartbeat_at,
       revokedAt: row.revoked_at,
+      sshHostIds: row.ssh_ids === null ? null : JSON.parse(row.ssh_ids),
+      dbConnectionIds: row.db_ids === null ? null : JSON.parse(row.db_ids),
+      activatedAt: row.activated_at,
     };
   }
 
@@ -711,33 +815,70 @@ export class Store {
     return row ? this.toDevice(row) : undefined;
   }
 
-  /** 同步凭证只在创建时返回一次，服务端只存它的散列。 */
-  createDevice(accountId: string, input: { name: string; platform: Platform; intervalSec: number; autoSync: boolean }): { device: Device; syncKey: string } {
-    const syncKey = toBase64Url(randomKeyBytes());
-    const id = newId('dev');
-    this.db.run(
-      'INSERT INTO devices (id, account_id, name, platform, sync_key_hash, interval_sec, auto_sync, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-      id,
-      accountId,
-      input.name,
-      input.platform,
-      syncKeyHash(syncKey),
-      input.intervalSec,
-      input.autoSync ? 1 : 0,
-      Date.now(),
-    );
-    return { device: this.getDevice(accountId, id)!, syncKey };
+  private checkScope(accountId: string, scope: DeviceScope): void {
+    const hosts = new Set(this.listSshHosts(accountId).map((h) => h.id));
+    const dbs = new Set(this.listDbConnections(accountId).map((d) => d.id));
+    if (scope.sshHostIds?.some((id) => !hosts.has(id)) || scope.dbConnectionIds?.some((id) => !dbs.has(id))) {
+      throw new StoreError('授权目标不存在或无权访问', 403);
+    }
   }
 
-  updateDevice(accountId: string, id: string, input: { intervalSec: number; autoSync: boolean }): Device {
-    if (!this.getDevice(accountId, id)) throw new StoreError('设备不存在', 404);
-    this.db.run('UPDATE devices SET interval_sec = ?, auto_sync = ? WHERE id = ?', input.intervalSec, input.autoSync ? 1 : 0, id);
+  createDevice(accountId: string, input: DeviceScope & { name: string; platform: Platform; intervalSec: number; autoSync: boolean }): { device: Device } {
+    this.checkScope(accountId, input);
+    const id = newId('dev');
+    this.db.run(
+      'INSERT INTO devices (id, account_id, name, platform, sync_key_hash, interval_sec, auto_sync, created_at, ssh_ids, db_ids) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      id, accountId, input.name, input.platform, '', input.intervalSec, input.autoSync ? 1 : 0, Date.now(),
+      JSON.stringify(input.sshHostIds), JSON.stringify(input.dbConnectionIds),
+    );
+    this.audit(accountId, '创建设备', id);
+    return { device: this.getDevice(accountId, id)! };
+  }
+
+  updateDevice(accountId: string, id: string, input: Partial<DeviceScope> & { intervalSec: number; autoSync: boolean }): Device {
+    const current = this.getDevice(accountId, id);
+    if (!current) throw new StoreError('设备不存在', 404);
+    const scope = { ...current, ...input };
+    this.checkScope(accountId, scope);
+    this.db.transaction(() => {
+      this.db.run('UPDATE devices SET interval_sec = ?, auto_sync = ?, ssh_ids = ?, db_ids = ?, activation_hash = NULL WHERE id = ?',
+        input.intervalSec, input.autoSync ? 1 : 0, JSON.stringify(scope.sshHostIds), JSON.stringify(scope.dbConnectionIds), id);
+      this.bump(accountId);
+      this.audit(accountId, '修改设备授权', id);
+    });
     return this.getDevice(accountId, id)!;
+  }
+
+  issueActivation(accountId: string, id: string): string {
+    const code = 'activate_' + toBase64Url(randomKeyBytes());
+    const { changes } = this.db.run('UPDATE devices SET activation_hash = ?, activation_expires = ? WHERE account_id = ? AND id = ? AND revoked_at IS NULL',
+      sha256Hex(code), Date.now() + 600_000, accountId, id);
+    if (!changes) throw new StoreError('设备不存在或已撤销', 409);
+    this.audit(accountId, '生成一次性激活码', id);
+    return code;
+  }
+
+  validActivation(id: string, code: string): boolean {
+    return !!this.db.get('SELECT 1 FROM devices WHERE id = ? AND activation_hash = ? AND activation_expires > ? AND revoked_at IS NULL',
+      id, sha256Hex(code), Date.now());
+  }
+
+  activate(id: string, code: string): string {
+    return this.db.transaction(() => {
+      const key = toBase64Url(randomKeyBytes());
+      const now = Date.now();
+      const row = this.db.get<{ account_id: string }>(
+        'UPDATE devices SET sync_key_hash = ?, activated_at = ?, activation_hash = NULL, activation_expires = NULL WHERE id = ? AND activation_hash = ? AND activation_expires > ? AND revoked_at IS NULL RETURNING account_id',
+        syncKeyHash(key), now, id, sha256Hex(code), now);
+      if (!row) throw new StoreError('激活码已使用、已过期或设备已撤销，请重新导出', 401);
+      this.audit(row.account_id, '设备已激活', id);
+      return key;
+    });
   }
 
   revokeDevice(accountId: string, id: string): Device {
     if (!this.getDevice(accountId, id)) throw new StoreError('设备不存在', 404);
-    this.db.run('UPDATE devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL', Date.now(), id);
+    this.db.run('UPDATE devices SET activation_hash = NULL, revoked_at = ? WHERE id = ? AND revoked_at IS NULL', Date.now(), id);
     return this.getDevice(accountId, id)!;
   }
 
@@ -748,12 +889,9 @@ export class Store {
     return true;
   }
 
-  /** 重置同步凭证：旧凭证立刻失效，已撤销的设备同时恢复。新凭证只在这里返回一次。 */
-  rotateDeviceKey(accountId: string, id: string): string {
+  rotateDeviceKey(accountId: string, id: string): void {
     if (!this.getDevice(accountId, id)) throw new StoreError('设备不存在', 404);
-    const syncKey = toBase64Url(randomKeyBytes());
-    this.db.run('UPDATE devices SET sync_key_hash = ?, revoked_at = NULL WHERE id = ?', syncKeyHash(syncKey), id);
-    return syncKey;
+    this.db.run("UPDATE devices SET sync_key_hash = '', activation_hash = NULL, activated_at = NULL, revoked_at = NULL WHERE id = ?", id);
   }
 
   /** 同步接口的鉴权：按凭证散列找设备；已撤销的当作不存在。 */
@@ -791,23 +929,25 @@ export class Store {
     };
   }
 
-  bundleFor(accountId: string): Omit<SyncBundle, 'serverTime'> {
-    return this.db.transaction(() => ({
-      v: this.version(accountId),
-      sshHosts: this.sshHostsForSync(accountId),
-      dbConnections: this.dbConnectionsForSync(accountId),
-      skills: this.skillsForSync(accountId),
-      knowledge: this.listKnowledge(accountId),
-      schemas: this.schemasForSync(accountId),
-    }));
+  targets(accountId: string, scope: DeviceScope) {
+    const ssh = scope.sshHostIds === null ? null : new Set(scope.sshHostIds);
+    const db = scope.dbConnectionIds === null ? null : new Set(scope.dbConnectionIds);
+    return {
+      sshHosts: this.listSshHosts(accountId).filter((h) => !ssh || ssh.has(h.id)),
+      dbConnections: this.listDbConnections(accountId).filter((c) => !db || db.has(c.id)),
+    };
   }
 
-  // ---------- 通用 ----------
-
-  private patchData(table: 'ssh_hosts' | 'db_connections', id: string, patch: Data): void {
-    const row = this.db.get<{ data: string }>(`SELECT data FROM ${table} WHERE id = ?`, id);
-    if (!row) throw new StoreError('记录不存在', 404);
-    this.db.run(`UPDATE ${table} SET data = ? WHERE id = ?`, JSON.stringify({ ...parse<Data>(row.data), ...patch }), id);
+  bundleFor(accountId: string, scope: DeviceScope = { sshHostIds: [], dbConnectionIds: [] }): Omit<SyncBundle, 'serverTime'> {
+    return this.db.transaction(() => {
+      const targets = this.targets(accountId, scope);
+      return {
+        v: this.version(accountId), ...targets,
+        skills: this.skillsForSync(accountId),
+        knowledge: this.listKnowledge(accountId),
+        schemas: this.schemasForSync(accountId, targets.dbConnections),
+      };
+    });
   }
 }
 

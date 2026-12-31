@@ -29,6 +29,7 @@ import {
 import {
   dbConnectionInputSchema,
   deviceInputSchema,
+  deviceScopeSchema,
   knowledgeInputSchema,
   passwordChangeSchema,
   passwordResetSchema,
@@ -76,6 +77,15 @@ type AppEnv = { Variables: { accountId: string } };
 export function createApp(deps: Deps): Hono<AppEnv> {
   const { store, config, hostKeys } = deps;
   const app = new Hono<AppEnv>();
+  store.migrateHostKeys(() => existsSync(hostKeys.path) ? JSON.parse(readFileSync(hostKeys.path, 'utf8')) : {});
+  app.use('/api/*', async (c, next) => {
+    c.header('Cache-Control', 'private, no-store');
+    c.header('X-Content-Type-Options', 'nosniff');
+    if (!c.req.path.startsWith('/api/sync/') && c.req.header('Sec-Fetch-Site') === 'cross-site') {
+      throw new HttpError(403, '请在平台页面操作');
+    }
+    await next();
+  });
 
   /** 内置管理员就是 HUB_ADMIN_USER 指定的那个账号：只有它能管理用户、从本机导入。 */
   const isAdmin = (accountId: string): boolean => store.usernameOf(accountId) === config.adminUser;
@@ -85,11 +95,39 @@ export function createApp(deps: Deps): Hono<AppEnv> {
     return accountId;
   }
 
-  // 登录限速：同一来源连续失败 5 次后暂停 30 秒
-  const loginFailures = new Map<string, number>();
-  function blockedFor(source: string): number {
-    const failures = loginFailures.get(source) ?? 0;
-    return failures >= 5 ? 30_000 : 0;
+  // 服务端按账号限制密码及动态码尝试。失败窗口有界，不依赖来访者提供的请求头。
+  const failures = new Map<string, { count: number; until: number }>();
+  function checkLimit(key: string) {
+    const entry = failures.get(key);
+    if (entry && entry.until <= Date.now()) failures.delete(key);
+    else if (entry && entry.count >= 5) throw new HttpError(429, '尝试次数过多，请 30 秒后再试');
+  }
+  function failed(key: string) {
+    const count = (failures.get(key)?.count ?? 0) + 1;
+    if (failures.size >= 5000) failures.delete(failures.keys().next().value!);
+    failures.set(key, { count, until: Date.now() + 30_000 });
+  }
+  const credentials = z.object({ password: z.string().min(1).max(1024), otp: z.string().trim().max(64).default('') });
+  function recheck(id: string, body: z.infer<typeof credentials>, operation: 'verify' | 'setup' | 'enable' | 'disable', token: string) {
+    const key = 'verify:' + id;
+    checkLimit(key);
+    const account = store.accountById(id);
+    const passwordOk = account && verifyPassword(body.password, account.password_hash);
+    const needOtp = store.hasTotp(id);
+    let valid = !!passwordOk;
+    if (passwordOk) {
+      if (operation === 'enable') valid = store.verifyTotp(id, body.otp, token);
+      else if (operation === 'setup') valid = !needOtp;
+      else if (needOtp || operation === 'disable') valid = /^\d{6}$/.test(body.otp) && store.verifyTotp(id, body.otp);
+    }
+    if (!valid) {
+      failed(key);
+      store.audit(id, '二次验证失败');
+      throw new HttpError(403, '密码或动态码不正确，已用过的动态码不能重复使用');
+    }
+    failures.delete(key);
+    store.verifySession(token);
+    store.audit(id, '二次验证通过');
   }
 
   // ---------- 登录 ----------
@@ -97,24 +135,25 @@ export function createApp(deps: Deps): Hono<AppEnv> {
   /** 登录页的提示：还在用初始密码时提醒一下。每次请求现算，管理员改完密码后提示马上消失。 */
   app.get('/api/auth/login-hint', (c) => {
     const admin = store.accountByUsername(config.adminUser);
-    const defaultPasswordInUse = admin ? verifyPassword(DEFAULT_ADMIN_PASSWORD, admin.password_hash) : false;
-    return c.json({ defaultPasswordInUse, adminUser: config.adminUser });
+    const defaultPasswordInUse = !!admin && isLoopbackUrl(config.publicEndpoint) && verifyPassword(DEFAULT_ADMIN_PASSWORD, admin.password_hash);
+    return c.json({ defaultPasswordInUse, adminUser: defaultPasswordInUse ? config.adminUser : 'admin' });
   });
 
   app.post('/api/auth/login', async (c) => {
-    const body = await parseJson(c, z.object({ username: z.string().min(1).max(128), password: z.string().min(1).max(1024) }));
-    const source = c.req.header('x-forwarded-for') ?? 'local';
-    if (blockedFor(source) > 0) return c.json({ error: '尝试次数过多，请 30 秒后再试' }, 429);
+    const body = await parseJson(c, credentials.extend({ username: z.string().min(1).max(128) }));
     const account = store.accountByUsername(body.username);
-    if (!account || !verifyPassword(body.password, account.password_hash)) {
-      loginFailures.set(source, (loginFailures.get(source) ?? 0) + 1);
-      if (blockedFor(source) > 0) setTimeout(() => loginFailures.delete(source), 30_000).unref();
-      return c.json({ error: '用户名或密码不正确' }, 401);
+    const key = 'login:' + (account?.id ?? 'unknown');
+    checkLimit(key);
+    if (!account || !verifyPassword(body.password, account.password_hash) || (store.hasTotp(account.id) ? !store.verifyTotp(account.id, body.otp) : !!body.otp)) {
+      failed(key);
+      if (account) store.audit(account.id, '登录验证失败');
+      return c.json({ error: '用户名、密码或动态码不正确' }, 401);
     }
-    loginFailures.delete(source);
+    failures.delete(key);
     const token = randomBytes(32).toString('base64url');
     store.createSession(account.id, token, SESSION_TTL_MS);
-    setCookie(c, SESSION_COOKIE, token, { httpOnly: true, sameSite: 'Lax', path: '/', maxAge: SESSION_TTL_MS / 1000 });
+    store.audit(account.id, '登录成功');
+    setCookie(c, SESSION_COOKIE, token, { httpOnly: true, secure: config.publicEndpoint.startsWith('https://'), sameSite: 'Lax', path: '/', maxAge: SESSION_TTL_MS / 1000 });
     return c.json({ username: account.username, isAdmin: account.username === config.adminUser });
   });
 
@@ -126,7 +165,45 @@ export function createApp(deps: Deps): Hono<AppEnv> {
     const accountId = token ? store.accountForSession(token) : undefined;
     if (!accountId) return c.json({ error: '未登录' }, 401);
     c.set('accountId', accountId);
+    const sensitive = /^\/api\/(devices|users|host-keys|ssh-hosts|db-connections|import)(\/|$)/.test(c.req.path)
+      && (c.req.method !== 'GET' || /\/(bind-code|download)$/.test(c.req.path));
+    if (sensitive && !store.recentlyVerified(token!)) throw new HttpError(428, '请重新验证登录密码');
     await next();
+  });
+
+  app.get('/api/security/events', (c) => c.json(store.securityEvents(c.get('accountId'))));
+  app.post('/api/auth/verify', async (c) => {
+    const id = c.get('accountId');
+    const token = getCookie(c, SESSION_COOKIE)!;
+    const body = await parseJson(c, credentials);
+    if (!store.accountForSession(token)) throw new HttpError(401, '请重新登录');
+    recheck(id, body, 'verify', token);
+    return c.json({ ok: true });
+  });
+
+  app.get('/api/auth/totp', (c) => c.json({ enabled: store.hasTotp(c.get('accountId')) }));
+  app.post('/api/auth/totp/:operation', async (c) => {
+    const id = c.get('accountId');
+    const op = pathId(c, 'operation');
+    if (op !== 'setup' && op !== 'enable' && op !== 'disable') throw new HttpError(404, '操作不存在');
+    const token = getCookie(c, SESSION_COOKIE)!;
+    const body = await parseJson(c, credentials);
+    if (!store.accountForSession(token)) throw new HttpError(401, '请重新登录');
+    recheck(id, body, op, token);
+    if (op === 'setup') return c.json(store.beginTotp(id, token));
+    if (op === 'disable') store.removeTotp(id);
+    store.deleteSessionsOf(id, token);
+    store.audit(id, op === 'enable' ? '开启两步验证' : '关闭两步验证');
+    return c.json({ ok: true });
+  });
+
+  app.use('/api/*', async (c, next) => {
+    const id = c.get('accountId');
+    await next();
+    if (id && c.req.method !== 'GET' && !c.req.path.startsWith('/api/devices') && c.res.ok) {
+      const [, , category, resource, action] = c.req.path.split('/');
+      store.audit(id, [c.req.method, category, action].filter(Boolean).join(' '), resource ?? '');
+    }
   });
 
   app.post('/api/auth/logout', (c) => {
@@ -146,7 +223,13 @@ export function createApp(deps: Deps): Hono<AppEnv> {
     const accountId = c.get('accountId');
     const body = await parseJson(c, passwordChangeSchema);
     const account = store.accountById(accountId);
-    if (!account || !verifyPassword(body.currentPassword, account.password_hash)) throw new HttpError(400, '当前密码不正确');
+    const changeKey = 'change:' + accountId;
+    checkLimit(changeKey);
+    if (!account || !verifyPassword(body.currentPassword, account.password_hash)) {
+      failed(changeKey);
+      throw new HttpError(400, '当前密码不正确');
+    }
+    failures.delete(changeKey);
     store.setPassword(accountId, hashPassword(body.newPassword));
     store.deleteSessionsOf(accountId, getCookie(c, SESSION_COOKIE));
     return c.json({ ok: true });
@@ -194,7 +277,7 @@ export function createApp(deps: Deps): Hono<AppEnv> {
     let hostKey: { known: boolean; changed: boolean; fingerprint: string } | null = null;
     const policy: HostKeyPolicy = {
       verify: async (hostname, port, fingerprint) => {
-        const verdict = await hostKeys.check(hostname, port, fingerprint);
+        const verdict = store.checkHostKey(accountId, hostname, port, fingerprint);
         hostKey = { known: verdict.known, changed: verdict.changed, fingerprint: verdict.fingerprint };
         return verdict.ok;
       },
@@ -219,16 +302,15 @@ export function createApp(deps: Deps): Hono<AppEnv> {
         policy,
       );
     }
-    await hostKeys.save();
     return c.json({ result, host: store.recordSshTest(accountId, id, result), hostKey });
   });
 
-  app.get('/api/host-keys', async (c) => c.json(await hostKeys.list()));
+  app.get('/api/host-keys', async (c) => c.json(store.hostKeys(c.get('accountId'))));
 
   /** 人工核实过新指纹后，删掉旧记录让下次连接重新记录。 */
   app.delete('/api/host-keys', async (c) => {
     const body = await parseJson(c, z.object({ host: z.string().min(1), port: z.number().int().min(1).max(65535) }));
-    await hostKeys.forget(body.host, body.port);
+    store.forgetHostKey(c.get('accountId'), body.host, body.port);
     return c.json({ ok: true });
   });
 
@@ -562,14 +644,14 @@ export function createApp(deps: Deps): Hono<AppEnv> {
 
   app.get('/api/devices', (c) => c.json(store.listDevices(c.get('accountId'))));
 
-  /** 创建设备。响应里带一次性的同步凭证。 */
+  /** 新建设备默认不授权 SSH 或数据库。 */
   app.post('/api/devices', async (c) => {
     const body = await parseJson(c, deviceInputSchema);
     return c.json(store.createDevice(c.get('accountId'), body), 201);
   });
 
   app.put('/api/devices/:id', async (c) => {
-    const body = await parseJson(c, z.object({ intervalSec: z.number().int().min(30).max(86_400), autoSync: z.boolean() }));
+    const body = await parseJson(c, deviceScopeSchema.partial().extend({ intervalSec: z.number().int().min(30).max(86_400), autoSync: z.boolean() }));
     return c.json(store.updateDevice(c.get('accountId'), pathId(c, 'id'), body));
   });
 
@@ -579,14 +661,23 @@ export function createApp(deps: Deps): Hono<AppEnv> {
     const id = pathId(c, 'id');
     const device = store.getDevice(accountId, id);
     if (!device) throw new HttpError(404, '设备不存在');
-    const syncKey = store.rotateDeviceKey(accountId, id);
+    store.rotateDeviceKey(accountId, id);
+    store.audit(accountId, '重置设备凭证', id);
     const dirs = exportDirs(config.dataDir, device.platform, id);
     rmSync(join(dirs.installDir, 'hub.config.json'), { force: true });
     rmSync(dirs.keyPath, { force: true });
-    return c.json({ device: store.getDevice(accountId, id), syncKey });
+    rmSync(dirs.zipPath, { force: true });
+    return c.json({ device: store.getDevice(accountId, id) });
   });
 
-  app.post('/api/devices/:id/revoke', (c) => c.json(store.revokeDevice(c.get('accountId'), pathId(c, 'id'))));
+  app.post('/api/devices/:id/revoke', (c) => {
+    const id = c.get('accountId');
+    const device = store.revokeDevice(id, pathId(c, 'id'));
+    store.audit(id, '撤销设备', device.id);
+    const dirs = exportDirs(config.dataDir, device.platform, device.id);
+    for (const file of [dirs.zipPath, dirs.keyPath, join(dirs.installDir, 'hub.config.json')]) rmSync(file, { force: true });
+    return c.json(device);
+  });
 
   /**
    * 删除设备：记录、导出的插件包和留存的同步凭证一起删掉。
@@ -605,19 +696,19 @@ export function createApp(deps: Deps): Hono<AppEnv> {
       throw new HttpError(409, `导出的插件包删不掉：${messageOf(err)}。如果这个插件正在运行，先在 agent 平台里停用它再删除`);
     }
     store.deleteDevice(accountId, id);
+    store.audit(accountId, '删除设备', id);
     rmSync(dirs.keyPath, { force: true });
     return c.json({ ok: true });
   });
 
-  /** 导出插件：写到本机目录并打 zip。刚创建或刚重置的设备要在请求里带上同步凭证。 */
+  /** 每次导出生成新的一次性激活码，已安装的设备在新激活成功后才失效。 */
   app.post('/api/devices/:id/export', async (c) => {
     const accountId = c.get('accountId');
     const id = pathId(c, 'id');
-    const body = await parseJson(c, z.object({ syncKey: z.string().min(20).optional() }));
     const device = store.getDevice(accountId, id);
     if (!device) throw new HttpError(404, '设备不存在');
     if (device.revokedAt) throw new HttpError(409, '设备已撤销：请重置凭证或重新创建');
-    if (body.syncKey && !store.deviceByKey(id, body.syncKey)) throw new HttpError(400, '同步凭证与这台设备不匹配');
+    if (!isLoopbackUrl(config.publicEndpoint) && !config.publicEndpoint.startsWith('https://')) throw new HttpError(400, '远程设备需要 HTTPS 地址');
     // 反向代理可能把请求转到回环地址。仅本地访问本地平台时展示磁盘路径。
     const local = isLoopbackUrl(config.publicEndpoint) && isLoopbackUrl(c.req.url) && isLoopbackUrl(c.req.header('origin') ?? c.req.url);
     const result = exportPlugin({
@@ -626,9 +717,9 @@ export function createApp(deps: Deps): Hono<AppEnv> {
       pluginBundlePath: config.pluginBundlePath,
       publicEndpoint: config.publicEndpoint,
       device,
-      syncKey: body.syncKey ?? null,
+      syncKey: store.issueActivation(accountId, id),
     });
-    return c.json({ bindCode: result.bindCode, syncKey: result.syncKey, embedded: result.embedded, steps: result.steps, dirs: local ? result.dirs : null });
+    return c.json({ bindCode: result.bindCode, embedded: result.embedded, steps: result.steps, dirs: local ? result.dirs : null });
   });
 
   /** 再次查看绑定码（同步链接）：从导出目录里留存的凭证取。 */
@@ -640,7 +731,8 @@ export function createApp(deps: Deps): Hono<AppEnv> {
     if (device.revokedAt) throw new HttpError(409, '设备已撤销：请重置凭证后重新导出');
     const syncKey = readExportedSyncKey(exportDirs(config.dataDir, device.platform, id));
     if (!syncKey) throw new HttpError(409, '这台设备还没有导出过，请先点"导出插件"');
-    if (!store.deviceByKey(id, syncKey)) throw new HttpError(409, '凭证已经重置过：请重新导出插件，旧插件需要重新安装');
+    if (!store.validActivation(id, syncKey)) throw new HttpError(409, '激活码已过期或已使用，请重新导出');
+    store.audit(accountId, '查看一次性绑定码', id);
     return c.json({ bindCode: bindCodeFor(device, config.publicEndpoint, syncKey), embedded: device.autoSync });
   });
 
@@ -652,9 +744,10 @@ export function createApp(deps: Deps): Hono<AppEnv> {
     if (device.revokedAt) throw new HttpError(409, '设备已撤销，请先重置凭证');
     const dirs = exportDirs(config.dataDir, device.platform, id);
     c.header('Cache-Control', 'private, no-store');
+    const syncKey = readExportedSyncKey(dirs);
+    if (!syncKey || !store.validActivation(id, syncKey)) throw new HttpError(409, '激活码已过期或已使用，请重新导出');
+    store.audit(accountId, '下载安装包', id);
     if (c.req.query('format') === 'skill') {
-      const syncKey = readExportedSyncKey(dirs);
-      if (!syncKey || !store.deviceByKey(id, syncKey)) throw new HttpError(409, '请先重新导出设备');
       if (!existsSync(config.pluginBundlePath)) throw new HttpError(409, '插件程序尚未打包');
       const bytes = zipInstallSkill({
         device, platform: device.platform, endpoint: config.publicEndpoint, syncKey,
@@ -673,6 +766,12 @@ export function createApp(deps: Deps): Hono<AppEnv> {
 
   // ---------- 同步接口（设备凭证） ----------
 
+  app.post('/api/sync/:deviceId/activate', (c) => {
+    const code = c.req.header('authorization')?.match(/^Bearer (activate_[A-Za-z0-9_-]{43})$/)?.[1];
+    if (!code) throw new HttpError(401, '激活码不正确');
+    return c.json({ syncKey: store.activate(pathId(c, 'deviceId'), code) });
+  });
+
   function syncDevice(c: Context): { deviceId: string; accountId: string; key: string } {
     const deviceId = pathId(c, 'deviceId');
     const header = c.req.header('authorization') ?? '';
@@ -688,7 +787,7 @@ export function createApp(deps: Deps): Hono<AppEnv> {
     return { deviceId, accountId: row.account_id, key };
   }
 
-  function envelope(c: Context, kind: 'manifest' | 'bundle', deviceId: string, key: string, payload: unknown) {
+  function envelope(c: Context, kind: 'manifest' | 'bundle' | 'target', deviceId: string, key: string, payload: unknown) {
     c.header('Content-Type', 'application/octet-stream');
     c.header('Cache-Control', 'no-store');
     return c.body(toArrayBuffer(sealPayload(kind, deviceId, key, payload)));
@@ -699,6 +798,9 @@ export function createApp(deps: Deps): Hono<AppEnv> {
     // 插件每次同步都先来问清单，版本没变也会到这一步：这就是设备的心跳
     store.recordHeartbeat(deviceId);
     const counts = store.counts(accountId);
+    const targets = store.targets(accountId, store.getDevice(accountId, deviceId)!);
+    counts.sshHosts = targets.sshHosts.length;
+    counts.dbConnections = targets.dbConnections.length;
     const manifest: SyncManifest = {
       v: store.version(accountId),
       serverTime: Date.now(),
@@ -709,7 +811,25 @@ export function createApp(deps: Deps): Hono<AppEnv> {
 
   app.get('/api/sync/:deviceId/bundle', (c) => {
     const { deviceId, accountId, key } = syncDevice(c);
-    return envelope(c, 'bundle', deviceId, key, { ...store.bundleFor(accountId), serverTime: Date.now() });
+    return envelope(c, 'bundle', deviceId, key, { ...store.bundleFor(accountId, store.getDevice(accountId, deviceId)!), serverTime: Date.now() });
+  });
+
+  // 每次连接单独授权，只返回当前目标。拒绝旧安装包使用长期密钥换取连接凭证。
+  app.post('/api/sync/:deviceId/target', async (c) => {
+    const body = await parseJson(c, z.object({ kind: z.enum(['ssh', 'db']), id: z.string().min(1).max(64) }));
+    const { deviceId, accountId, key } = syncDevice(c);
+    const device = store.getDevice(accountId, deviceId)!;
+    if (!device.activatedAt) throw new HttpError(403, '请重新导出并安装新版客户端');
+    const ssh = body.kind === 'ssh';
+    const ids = ssh ? device.sshHostIds : device.dbConnectionIds;
+    const target = ssh ? store.getSshHost(accountId, body.id) : store.getDbConnection(accountId, body.id);
+    if (!target || (ids !== null && !ids.includes(body.id))) {
+      store.audit(accountId, '拒绝连接授权', deviceId);
+      throw new HttpError(403, '设备未获授权或目标不存在');
+    }
+    const secret = ssh ? store.sshSecret(accountId, body.id) : { password: store.dbSecret(accountId, body.id) ?? '' };
+    store.audit(accountId, ssh ? '获取 SSH 连接凭证' : '获取数据库连接凭证', deviceId + '/' + body.id);
+    return envelope(c, 'target', deviceId, key, { ...target, ...secret });
   });
 
   app.post('/api/sync/:deviceId/ack', async (c) => {

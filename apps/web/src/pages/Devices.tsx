@@ -1,11 +1,11 @@
 /** 导出与设备：为每个 agent 平台建一台"设备"，导出对应的插件包。 */
-import { CopyOutlined, DownloadOutlined, EyeInvisibleOutlined, EyeOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons';
-import { App as AntApp, Alert, Button, Card, Drawer, Form, Input, InputNumber, Modal, Popconfirm, Radio, Space, Steps, Table, Tag, Tooltip, Typography, type TableColumnsType } from 'antd';
+import { CopyOutlined, DownloadOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons';
+import { App as AntApp, Alert, Button, Card, Drawer, Select, Form, Input, InputNumber, Modal, Popconfirm, Radio, Space, Steps, Table, Tag, Tooltip, Typography, type TableColumnsType } from 'antd';
 import { useCallback, useEffect, useState } from 'react';
 import { PLATFORM_LABELS, PLATFORMS, usesMarketplace, type Device, type Platform } from '@hub/shared';
 import { api, errorText } from '../api.ts';
 import { CopyButton, CopyableText, PageHeader, useCopy } from '../components.tsx';
-import { formatAgo, formatTime, maskSecret } from '../fmt.ts';
+import { formatAgo, formatTime } from '../fmt.ts';
 
 const PLATFORM_COLOR: Record<Platform, string> = { zcode: 'geekblue', codex: 'purple', dsh: 'orange', workbuddy: 'cyan' };
 
@@ -20,37 +20,40 @@ const DEFAULT_NAME: Record<Platform, string> = { zcode: '我的 ZCode', codex: '
 
 interface ExportResponse {
   bindCode: string;
-  /** 只在刚创建设备的那次导出里返回。 */
-  syncKey: string | null;
   /** 插件包里有没有带同步配置。 */
   embedded: boolean;
   steps: string[];
   dirs: { marketDir: string; installDir: string; zipPath: string; keyPath: string } | null;
 }
 
-interface CreateValues {
+interface ScopeValues {
+  sshHostIds: string[];
+  dbConnectionIds: string[];
+}
+interface SecurityEvent { seq: number; action: string; target: string; at: number }
+type Option = { label: string; value: string };
+
+function ScopeFields({ hosts, databases }: { hosts: Option[]; databases: Option[] }) {
+  return <>
+    <Form.Item name="sshHostIds" label="允许使用的 SSH 主机" extra="留空表示不允许访问。新增主机需要单独授权。">
+      <Select mode="multiple" optionFilterProp="label" allowClear options={hosts} placeholder="不授权 SSH 主机" />
+    </Form.Item>
+    <Form.Item name="dbConnectionIds" label="允许使用的数据库" extra="留空表示不允许访问。技能和知识仍会同步。">
+      <Select mode="multiple" optionFilterProp="label" allowClear options={databases} placeholder="不授权数据库" />
+    </Form.Item>
+  </>;
+}
+
+interface CreateValues extends ScopeValues {
   name: string;
   platform: Platform;
   syncMode: 'auto' | 'bind';
   intervalSec: number;
 }
 
-interface SettingValues {
+interface SettingValues extends ScopeValues {
   autoSync: boolean;
   intervalSec: number;
-}
-
-/** 一段可以显隐的敏感值：默认只显示头尾。 */
-function RevealableSecret({ value }: { value: string }) {
-  const [shown, setShown] = useState(false);
-  return (
-    <Space.Compact style={{ width: '100%' }}>
-      <Input readOnly value={shown ? value : maskSecret(value)} className="mono" />
-      <Button icon={shown ? <EyeInvisibleOutlined /> : <EyeOutlined />} onClick={() => setShown(!shown)}>
-        {shown ? '隐藏' : '显示'}
-      </Button>
-    </Space.Compact>
-  );
 }
 
 const unzipHelp = {
@@ -82,7 +85,7 @@ function DownloadCard({ platform, download, embedded }: { platform: Platform; do
             : '在包含 agent-hub 的文件夹内打开终端，运行以下命令生成本机配置。'}
         </Typography.Text>
         <CopyableText className="mono" style={{ wordBreak: 'break-all' }} text={command} />
-        {embedded && <Typography.Text type="warning">此包包含设备同步凭证，请妥善保管，切勿分享。</Typography.Text>}
+        {embedded && <Typography.Text type="warning">此包包含一次性激活码，请妥善保管，切勿分享。</Typography.Text>}
       </Space>
     </Card>
   );
@@ -112,7 +115,7 @@ function InstallSkillCard({ device, download, embedded }: { device: Device; down
         ]} />
         <Typography.Text type="secondary">也可以让本机 Agent 按 SKILL.md 安装，或在该文件夹运行以下命令。任选一种方式即可。</Typography.Text>
         <CopyableText className="mono" text="node scripts/install.mjs" />
-        {embedded && <Alert type="warning" showIcon message="安装包含设备凭证，请勿分享或上传到聊天。安装完成后可以删除下载包及解压目录。" />}
+        {embedded && <Alert type="warning" showIcon message="安装包含一次性激活码，请勿分享或上传到聊天。安装完成后可以删除下载包及解压目录。" />}
       </Space>
     </Card>
   );
@@ -160,18 +163,13 @@ function ExportView({ data, device, onClose }: { data: ExportResponse; device: D
         )}
 
         {data.embedded ? (
-          <Card size="small" title="同步凭证（已写进插件包）" extra={data.syncKey && <CopyButton text={data.syncKey} label="复制凭证" />}>
-            {data.syncKey ? <RevealableSecret value={data.syncKey} /> : null}
-            <Typography.Paragraph type="secondary" style={{ margin: '8px 0 0', fontSize: 12 }}>
-              同步凭证已写入插件包里的 hub.config.json，安装后自动生效。
-              它只能用来同步你在平台上的能力，拿不到别人的数据。怀疑泄露时回到列表点「重置凭证」。
-            </Typography.Paragraph>
-          </Card>
+          <Alert type="info" showIcon message="请在导出后 10 分钟内安装，仅可激活一次"
+            description="重新导出会让上一个未用的激活码失效。新安装激活后，原客户端将无法继续连接。每台电脑请单独创建设备。" />
         ) : (
           <Card size="small" title="绑定码（插件包里没有带同步配置）" extra={<CopyButton text={data.bindCode} label="复制绑定码" />}>
             <CopyableText className="mono" style={{ wordBreak: 'break-all' }} text={data.bindCode} />
             <Typography.Paragraph type="secondary" style={{ margin: '8px 0 0', fontSize: 12 }}>
-              安装后在对话里对 agent 说「用这个绑定码绑定 Agent Hub」，agent 会调用 hub_bind 完成绑定；之后想改同步间隔也在对话里说。
+              绑定码仅可使用一次，导出后 10 分钟内完成绑定。
               这台设备没有开自动同步：绑定后插件只在启动时和你要求时同步。
             </Typography.Paragraph>
           </Card>
@@ -203,6 +201,9 @@ function ExportView({ data, device, onClose }: { data: ExportResponse; device: D
 
 export function Devices() {
   const { message } = AntApp.useApp();
+  const [hosts, setHosts] = useState<Option[]>([]);
+  const [databases, setDatabases] = useState<Option[]>([]);
+  const [events, setEvents] = useState<SecurityEvent[] | null>(null);
   const [devices, setDevices] = useState<Device[]>([]);
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
@@ -218,7 +219,14 @@ export function Devices() {
 
   const load = useCallback(async () => {
     try {
-      setDevices(await api.get<Device[]>('/api/devices'));
+      const [list, ssh, db] = await Promise.all([
+        api.get<Device[]>('/api/devices'),
+        api.get<{id: string; alias: string}[]>('/api/ssh-hosts'),
+        api.get<{id: string; name: string}[]>('/api/db-connections'),
+      ]);
+      setHosts(ssh.map((h) => ({ label: h.alias, value: h.id })));
+      setDatabases(db.map((d) => ({ label: d.name, value: d.id })));
+      setDevices(list);
     } catch (err) {
       message.error(errorText(err));
     } finally {
@@ -239,7 +247,7 @@ export function Devices() {
   }, []);
 
   const openCreate = () => {
-    form.setFieldsValue({ name: DEFAULT_NAME.zcode, platform: 'zcode', syncMode: 'auto', intervalSec: 300 });
+    form.setFieldsValue({ sshHostIds: [], dbConnectionIds: [], name: DEFAULT_NAME.zcode, platform: 'zcode', syncMode: 'auto', intervalSec: 300 });
     setCreating(true);
   };
 
@@ -248,13 +256,15 @@ export function Devices() {
     if (!values) return;
     setBusy(true);
     try {
-      const created = await api.post<{ device: Device; syncKey: string }>('/api/devices', {
+      const created = await api.post<{ device: Device }>('/api/devices', {
         name: values.name.trim(),
+        sshHostIds: values.sshHostIds,
+        dbConnectionIds: values.dbConnectionIds,
         platform: values.platform,
         autoSync: values.syncMode === 'auto',
         intervalSec: values.intervalSec,
       });
-      const data = await api.post<ExportResponse>(`/api/devices/${created.device.id}/export`, { syncKey: created.syncKey });
+      const data = await api.post<ExportResponse>(`/api/devices/${created.device.id}/export`);
       setCreating(false);
       setExported({ data, device: created.device });
       await load();
@@ -349,7 +359,11 @@ export function Devices() {
       dataIndex: 'name',
       render: (value: string, device) => (
         <Space size={8}>
-          <Typography.Text strong>{value}</Typography.Text>
+          <div>
+            <Typography.Text strong>{value}</Typography.Text>
+            <div><Typography.Text type="secondary" style={{fontSize:12}}>SSH {device.sshHostIds?.length ?? '全部'} · 数据库 {device.dbConnectionIds?.length ?? '全部'}</Typography.Text></div>
+            {!device.activatedAt && !device.revokedAt && <Tag color="orange">请安装新版并激活</Tag>}
+          </div>
           {device.revokedAt ? (
             <Tag color="error" style={{ marginInlineEnd: 0 }}>
               已撤销
@@ -412,10 +426,14 @@ export function Devices() {
             绑定码
           </Button>
           <Button type="link" size="small" disabled={Boolean(device.revokedAt)} onClick={() => {
-            settingsForm.setFieldsValue({ autoSync: device.autoSync, intervalSec: device.intervalSec });
+            settingsForm.setFieldsValue({
+              autoSync: device.autoSync, intervalSec: device.intervalSec,
+              sshHostIds: hosts.filter((h) => device.sshHostIds === null || device.sshHostIds.includes(h.value)).map((h) => h.value),
+              dbConnectionIds: databases.filter((d) => device.dbConnectionIds === null || device.dbConnectionIds.includes(d.value)).map((d) => d.value),
+            });
             setSettingsFor(device);
           }}>
-            同步设置
+            授权与同步
           </Button>
           <Popconfirm
             title={`重置 ${device.name} 的凭证？`}
@@ -429,7 +447,7 @@ export function Devices() {
             </Button>
           </Popconfirm>
           {device.revokedAt ? null : (
-            <Popconfirm title={`撤销 ${device.name}？`} description="撤销后对应插件无法再同步，也不能再导出。重置凭证可以恢复。" okText="撤销" okButtonProps={{ danger: true }} onConfirm={() => void revoke(device)}>
+            <Popconfirm title={`撤销 ${device.name}？`} description="新版客户端将无法新建连接。撤销不能清除旧版已下载的密码，设备丢失请更换目标凭证。" okText="撤销" okButtonProps={{ danger: true }} onConfirm={() => void revoke(device)}>
               <Button type="link" size="small" danger>
                 撤销
               </Button>
@@ -455,9 +473,10 @@ export function Devices() {
     <div>
       <PageHeader
         title="导出与设备"
-        description="每个 agent 平台建一台设备，导出它对应的插件包。插件把这里维护的主机、数据库、技能与知识同步过去，装一次就一直是最新的。"
+        description="每台电脑的每个客户端单独创建设备。旧版设备请先检查授权范围，再重新导出并安装。"
         extra={
           <>
+            <Button onClick={() => void api.get<SecurityEvent[]>('/api/security/events').then(setEvents).catch((err) => message.error(errorText(err)))}>安全记录</Button>
             <Button icon={<ReloadOutlined />} onClick={() => void load()}>
               刷新
             </Button>
@@ -468,6 +487,13 @@ export function Devices() {
         }
       />
 
+      <Drawer title="本账号最近 100 条安全记录" open={events !== null} onClose={() => setEvents(null)} width={680}>
+        <Table<SecurityEvent> rowKey="seq" size="small" dataSource={events ?? []} columns={[
+          { title: '时间', dataIndex: 'at', render: (at: number) => formatTime(at) },
+          { title: '操作', dataIndex: 'action' },
+          { title: '对象 ID', dataIndex: 'target', render: (id: string) => <span style={{wordBreak:'break-all'}}>{id}</span> },
+        ]} />
+      </Drawer>
       <Table<Device>
         rowKey="id"
         loading={loading}
@@ -510,6 +536,7 @@ export function Devices() {
           <Form.Item name="name" label="设备名称" rules={[{ required: true, message: '请输入设备名称' }]} extra="只是给你自己看的，例如「办公室电脑的 ZCode」。">
             <Input maxLength={64} />
           </Form.Item>
+          <ScopeFields hosts={hosts} databases={databases} />
           <Form.Item name="syncMode" label="同步方式">
             <Radio.Group>
               <Radio.Button value="auto">自动同步（推荐）</Radio.Button>
@@ -522,7 +549,7 @@ export function Devices() {
                 <InputNumber min={30} max={86_400} step={30} style={{ width: 180 }} />
               </Form.Item>
               <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>
-                同步凭证会写进插件包的配置里，装好后自动保持最新。传输和本机缓存都是加密的。
+                安装包包含 10 分钟内有效的一次性激活码。SSH 和数据库连接需要平台在线授权。
               </Typography.Paragraph>
             </>
           ) : (
@@ -543,6 +570,8 @@ export function Devices() {
         destroyOnClose
       >
         <Form<SettingValues> form={settingsForm} layout="vertical" requiredMark={false}>
+          <Alert type="info" message="保存后仅授权选中的目标，未使用的安装码将失效。旧设备请重新安装，新增目标需手动勾选。" />
+          <ScopeFields hosts={hosts} databases={databases} />
           <Form.Item name="autoSync" label="自动同步" valuePropName="checked" extra="关掉后：已经装好的插件不受影响；下次导出的插件包里不带同步凭证，需要用绑定码配置。">
             <Radio.Group>
               <Radio.Button value={true}>自动同步</Radio.Button>
@@ -570,12 +599,12 @@ export function Devices() {
               message="怎么用"
               description={
                 bindFor.embedded
-                  ? '这台设备开了自动同步，正常情况下用不到绑定码：插件包里已经带了同步配置。只有在插件目录里的配置文件丢了的时候才需要它。'
+                  ? '自动安装与手动绑定共用一次激活机会，请只选一种方式。'
                   : '在对话里对 agent 说「用这个绑定码绑定 Agent Hub：……」，agent 会调用 hub_bind 完成绑定。也可以在终端运行 node <插件目录>/dist/server.mjs bind <绑定码>。'
               }
             />
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              绑定码里带着这台设备的同步凭证，不要发到群里或提交到代码仓库。
+              绑定码 10 分钟内有效，只能使用一次。请勿分享。
             </Typography.Text>
           </Space>
         ) : (

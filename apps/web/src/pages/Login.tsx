@@ -20,10 +20,10 @@ export function Login() {
 
   const from = (location.state as { from?: string } | null)?.from ?? '/';
 
-  const submit = async (values: { username: string; password: string }) => {
+  const submit = async (values: { username: string; password: string; otp?: string }) => {
     setBusy(true);
     try {
-      await auth.login(values.username.trim(), values.password);
+      await auth.login(values.username.trim(), values.password, values.otp);
       navigate(from, { replace: true });
     } catch (err) {
       message.error(errorText(err));
@@ -61,6 +61,9 @@ export function Login() {
           </Form.Item>
           <Form.Item name="password" label="密码" rules={[{ required: true, message: '请输入密码' }]}>
             <Input.Password prefix={<LockOutlined />} />
+          </Form.Item>
+          <Form.Item name="otp" label="动态验证码" extra="仅开启两步验证后填写。使用恢复码登录将解除两步验证。">
+            <Input.Password autoComplete="one-time-code" placeholder="6 位动态码或一次性恢复码" maxLength={64} />
           </Form.Item>
           <Button type="primary" htmlType="submit" block loading={busy}>
             登录

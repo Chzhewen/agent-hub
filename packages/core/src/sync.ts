@@ -47,7 +47,7 @@ function envelopeKey(syncKey: string, deviceId: string): Uint8Array {
   return deriveKey(syncKeyToBytes(syncKey), `agent-hub/sync/${deviceId}`, `envelope/v${SYNC_PROTOCOL_VERSION}`);
 }
 
-type PayloadKind = 'manifest' | 'bundle';
+type PayloadKind = 'manifest' | 'bundle' | 'target';
 
 function aadFor(kind: PayloadKind, deviceId: string): Uint8Array {
   return utf8(`${SYNC_PROTOCOL_VERSION}:${kind}:${deviceId}`);
@@ -83,10 +83,14 @@ function joinUrl(endpoint: string, path: string): string {
 }
 
 async function request(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  const parsed = new URL(url);
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname))) {
+    throw new Error('远程同步需要 HTTPS');
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    return await fetch(url, { ...init, redirect: 'error', signal: controller.signal });
   } catch (err) {
     const reason = err instanceof Error && err.name === 'AbortError' ? `请求超时（${timeoutMs}ms）` : String(err);
     throw new Error(`无法连接到平台 ${url}：${reason}`);
@@ -157,4 +161,26 @@ export async function sendAck(
     { method: 'POST', body: JSON.stringify(ack) },
     opts.timeoutMs ?? 10_000,
   );
+}
+
+export async function activateDevice(endpoint: string, deviceId: string, code: string): Promise<string> {
+  syncPaths(deviceId);
+  const bytes = await call(endpoint, '/api/sync/' + deviceId + '/activate', code, { method: 'POST' }, 10_000);
+  const { syncKey } = JSON.parse(new TextDecoder().decode(bytes));
+  syncKeyToBytes(syncKey);
+  return syncKey;
+}
+
+type Target<K extends 'ssh' | 'db'> = SyncBundle[K extends 'ssh' ? 'sshHosts' : 'dbConnections'][number];
+
+export async function fetchTarget<K extends 'ssh' | 'db'>(
+  config: { endpoint: string; deviceId: string; syncKey: string }, kind: K, id: string,
+): Promise<Target<K>> {
+  const { endpoint, deviceId, syncKey } = config;
+  syncPaths(deviceId);
+  const bytes = await call(endpoint, '/api/sync/' + deviceId + '/target', syncKey,
+    { method: 'POST', body: JSON.stringify({ kind, id }) }, 10_000);
+  const target = openPayload<Target<K>>('target', deviceId, syncKey, bytes);
+  if (target.id !== id || (kind === 'ssh') !== ('alias' in target)) throw new Error('连接目标不匹配');
+  return target;
 }

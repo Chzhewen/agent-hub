@@ -6,7 +6,7 @@ import { CORE_VERSION, indexViewOf, instructionsMarkdown } from '@hub/core';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { PluginConfig, SyncBundle } from '@hub/shared';
-import { configFromBindCode, homeDir, installedDevice, loadConfig, saveUserConfig } from './config.ts';
+import { activateConfig, configFromBindCode, homeDir, installedDevice, loadConfig, saveUserConfig } from './config.ts';
 import { describeError } from './format.ts';
 import { HubRuntime, type SyncOutcome } from './runtime.ts';
 import { registerHubTools } from './tools.ts';
@@ -56,7 +56,9 @@ export class PluginMain {
       // 没有可用的配置才继续绑定
     }
     const base = configFromBindCode(code, this.env, this.home);
-    const config: PluginConfig = { ...base, platform: platform ?? installedDevice()?.platform ?? base.platform };
+    const installed = installedDevice();
+    if (installed && installed.deviceId !== base.deviceId) throw new Error('绑定码与已安装设备不匹配');
+    const config = await activateConfig({ ...base, platform: installed?.platform ?? platform ?? base.platform }, this.home);
     const path = saveUserConfig(config, this.home);
     log(`已绑定设备 ${config.deviceId}，配置写入 ${path}`);
     this.current = this.create(config);

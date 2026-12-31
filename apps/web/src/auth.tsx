@@ -12,7 +12,7 @@ interface AuthState {
   isAdmin: boolean;
   /** 还在确认登录状态时为 true，此时不要急着跳登录页。 */
   loading: boolean;
-  login(username: string, password: string): Promise<void>;
+  login(username: string, password: string, otp?: string): Promise<void>;
   logout(): Promise<void>;
 }
 
@@ -33,8 +33,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener(UNAUTHORIZED_EVENT, handler);
   }, []);
 
-  const login = useCallback(async (name: string, password: string) => {
-    const current = await api.post<Me>('/api/auth/login', { username: name, password });
+  const login = useCallback(async (name: string, password: string, otp?: string) => {
+    const current = await api.post<Me>('/api/auth/login', { username: name, password, otp });
     setMe({ username: current.username, isAdmin: current.isAdmin });
   }, []);
 

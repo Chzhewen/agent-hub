@@ -7,7 +7,9 @@ import { strToU8, zipSync, type Zippable } from 'fflate';
 import { toBase64Url, utf8, fromBase64Url } from './crypto.ts';
 import { GUIDE_SKILL_NAME, PLUGIN_NAME, guideSkillMarkdown } from './skillmd.ts';
 
-export const PLUGIN_VERSION = '0.1.0';
+import { CORE_VERSION } from './version.ts';
+
+export const PLUGIN_VERSION = CORE_VERSION;
 export const PLUGIN_DESCRIPTION =
   'Agent Hub：把平台上统一维护的 SSH 主机、数据库连接、技能与知识交给 agent 使用，并自动保持同步。';
 export const MARKETPLACE_NAME = 'agent-hub-local';
@@ -53,7 +55,7 @@ const json = (value: unknown) => `${JSON.stringify(value, null, 2)}\n`;
 /** 三平台共用的文件：程序、引导技能，以及（开了自动同步时的）同步配置。 */
 function commonFiles(input: ExportInput): ExportFile[] {
   const files: ExportFile[] = [{ path: `${SERVER_ENTRY}`, data: input.serverBundle }];
-  // 开了自动同步才把同步凭证放进插件包；没开的之后用绑定码配置，凭证只出现在绑定码里
+  // 自动同步包带一次性激活码，手动安装由用户在本机绑定。
   if (input.device.autoSync) files.push({ path: 'hub.config.json', data: json(pluginConfigOf(input)) });
   files.push({ path: `skills/${GUIDE_SKILL_NAME}/SKILL.md`, data: guideSkillMarkdown() });
   files.push({
@@ -64,7 +66,7 @@ function commonFiles(input: ExportInput): ExportFile[] {
       `平台地址：${input.endpoint.replace(/\/+$/, '')}`,
       `设备：${input.device.name}（${input.device.id}）`,
       '',
-      '这个插件只包含同步客户端和工具，不包含任何主机或数据库的凭证；凭证走加密的同步通道获取。',
+      '导出后请在 10 分钟内激活。SSH 和数据库凭证只在连接时由平台按设备授权提供。',
       input.device.autoSync
         ? `同步设置：每 ${input.device.intervalSec} 秒自动同步。可以在对话里让 agent 调用 hub_config 修改。`
         : '这个包没有内置同步配置。安装后把平台上的绑定码告诉 agent（"用这个绑定码绑定 Agent Hub"），或在终端运行 `node dist/server.mjs bind <绑定码>`。',

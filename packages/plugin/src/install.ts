@@ -7,7 +7,7 @@ import { parse as parseToml } from 'smol-toml';
 import { parse as parseYaml } from 'yaml';
 import { fetchManifest, installConfig, workBuddyServer } from '@hub/core';
 import { PLATFORM_LABELS, PLATFORMS, type Platform } from '@hub/shared';
-import { homeDir, parseConfig } from './config.ts';
+import { activateConfig, homeDir, parseConfig } from './config.ts';
 import { HubRuntime } from './runtime.ts';
 
 type Installation = { platform: Platform; deviceId: string; autoSync: boolean };
@@ -115,15 +115,16 @@ export async function installFromSkill(spec: Installation) {
   const next = mergeClientConfig(platform, original, dir, home);
   const source = fileURLToPath(import.meta.url);
   const identity = join(dir, 'hub.config.json');
-  const config = autoSync ? parseConfig(textAt(join(dirname(source), 'hub.config.json'))) : null;
+  let config = autoSync ? parseConfig(textAt(join(dirname(source), 'hub.config.json'))) : null;
   if (autoSync && (!config || config.deviceId !== deviceId || config.platform !== platform)) {
     throw new Error('同步配置缺失或设备不匹配，请重新下载完整安装包。');
   }
   if (config) {
     try {
+      config = await activateConfig(config, home);
       await fetchManifest(config.endpoint, deviceId, config.syncKey);
     } catch {
-      throw new Error('设备验证失败，请检查网络、平台地址和设备凭证。未更改配置。');
+      throw new Error('设备验证失败，请检查网络和平台地址。激活码仅可使用一次，10 分钟后需重新导出。未更改本机配置。');
     }
   }
   if (original !== textAt(file)) throw new Error('客户端配置正在变更，请重试。');

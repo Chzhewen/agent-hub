@@ -59,7 +59,11 @@ function withRuntime<A extends object>(ctx: ToolContext, fn: (rt: HubRuntime, ar
     } catch (err) {
       return fail(describeError(err));
     }
-    return fn(rt, args);
+    try {
+      return await fn(rt, args);
+    } catch (err) {
+      return fail(describeError(err));
+    }
   };
 }
 
@@ -383,8 +387,9 @@ export function registerHubTools(server: McpServer, ctx: ToolContext): void {
     if (typeof data === 'string') return fail(data);
     const host = findHost(data, query);
     if (!host) return fail(`没有名为"${query}"的主机。${suggestions(hostNames(data), '主机别名')}`);
-    if (!host.password && !host.privateKey) return fail(`主机 ${host.alias} 在平台上没有保存凭证，请先在平台上补填。`);
-    return { host };
+    const target = await rt.target('ssh', host.id);
+    if (!target.password && !target.privateKey) return fail(`主机 ${host.alias} 在平台上没有保存凭证，请先在平台上补填。`);
+    return { host: target };
   };
 
   /** 建连并记录首次看到的指纹；失败时返回给模型的说明。 */
@@ -429,7 +434,7 @@ export function registerHubTools(server: McpServer, ctx: ToolContext): void {
         appendAudit(rt.dir, {
           at: started,
           tool: 'ssh_exec',
-          args: { host: host.alias, command: args.command.slice(0, 500) },
+          args: { host: host.alias },
           ok: result.code === 0 && !result.timedOut,
           durationMs: result.durationMs,
           detail: `exit ${result.code ?? 'n/a'}`,
@@ -486,7 +491,7 @@ export function registerHubTools(server: McpServer, ctx: ToolContext): void {
       appendAudit(rt.dir, {
         at: started,
         tool: 'ssh_transfer',
-        args: { host: host.alias, direction: args.direction, local: args.local_path, remote: args.remote_path },
+        args: { host: host.alias, direction: args.direction },
         ok: true,
         durationMs: Date.now() - started,
         detail: size === null ? undefined : `${size} bytes`,
@@ -587,7 +592,7 @@ export function registerHubTools(server: McpServer, ctx: ToolContext): void {
   const runSql = async (rt: HubRuntime, connection: string, sql: string, write: boolean): Promise<ToolResult> => {
     const found = await resolveConnection(rt, connection);
     if (!('conn' in found)) return found;
-    const { conn } = found;
+    const conn = await rt.target('db', found.conn.id);
     // 不在这里检查有没有密码：没保存密码就按空密码连接，登录失败时把数据库的原因原样告诉 agent
     if (write && conn.readOnly !== false) return fail(`连接 ${conn.name} 是只读的，只能用 db_query。需要写入时请用户在平台上把这个连接改成可写。`);
 
@@ -597,7 +602,7 @@ export function registerHubTools(server: McpServer, ctx: ToolContext): void {
     // 先过防护规则再建连：不合规的语句不用等数据库
     const verdict = inspectSql(conn.engine, sql, !write);
     if (!verdict.ok) {
-      appendAudit(rt.dir, { at: started, tool, args: { connection: conn.name, sql: sql.slice(0, 500) }, ok: false, durationMs: 0, detail: 'rejected by guard' });
+      appendAudit(rt.dir, { at: started, tool, args: { connection: conn.name }, ok: false, durationMs: 0, detail: 'rejected by guard' });
       return fail(`语句被防护规则拒绝：${verdict.reason}`);
     }
     let result: QueryResult;
@@ -613,7 +618,7 @@ export function registerHubTools(server: McpServer, ctx: ToolContext): void {
       appendAudit(rt.dir, {
         at: started,
         tool,
-        args: { connection: conn.name, sql: sql.slice(0, 500) },
+        args: { connection: conn.name },
         ok: false,
         durationMs: Date.now() - started,
         detail: rejected ? 'rejected by guard' : describeError(err).slice(0, 200),
@@ -623,7 +628,7 @@ export function registerHubTools(server: McpServer, ctx: ToolContext): void {
       const noPassword = conn.password ? '' : '（这个连接在平台上没有保存密码，是按空密码连接的；如果这个库需要密码，请用户在平台上补填）';
       return fail(`执行失败：${describeError(err)}${noPassword}`);
     }
-    appendAudit(rt.dir, { at: started, tool, args: { connection: conn.name, sql: sql.slice(0, 500) }, ok: true, durationMs: result.durationMs, detail: `${result.rowCount} rows` });
+    appendAudit(rt.dir, { at: started, tool, args: { connection: conn.name }, ok: true, durationMs: result.durationMs, detail: `${result.rowCount} rows` });
     const payload: Record<string, unknown> = {
       connection: conn.name,
       rowCount: result.rowCount,

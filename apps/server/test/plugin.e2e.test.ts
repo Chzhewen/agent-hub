@@ -119,7 +119,6 @@ let pgPort = 0;
 let base = '';
 let cookie = '';
 let device: Device;
-let bindCode = '';
 let installEntry = '';
 let proc: PluginProcess;
 let skill: Skill;
@@ -253,12 +252,11 @@ beforeAll(async () => {
   expect(knowledgeRes.status).toBe(201);
 
   // 建设备并导出插件包（带上同步配置）
-  const deviceRes = await post('/api/devices', { name: '测试机', platform: 'zcode', intervalSec: 300, autoSync: true });
+  const deviceRes = await post('/api/devices', { name: '测试机', sshHostIds: [hostRes.body.id], dbConnectionIds: null, platform: 'zcode', intervalSec: 300, autoSync: true });
   expect(deviceRes.status).toBe(201);
   device = deviceRes.body.device as Device;
   const exported = await post(`/api/devices/${device.id}/export`, { syncKey: deviceRes.body.syncKey });
   expect(exported.status).toBe(200);
-  bindCode = exported.body.bindCode;
   installEntry = join(exported.body.dirs.installDir, 'dist', 'server.mjs');
   expect(existsSync(installEntry)).toBe(true);
 
@@ -295,7 +293,7 @@ const toolNames = [
 describe('插件端到端', () => {
   it('WorkBuddy 独立启动 MCP，在自己的技能目录同步能力和附件', async () => {
     const home = join(workDir, 'WorkBuddy 用户');
-    const created = await post('/api/devices', { name: '测试 WorkBuddy', platform: 'workbuddy' });
+    const created = await post('/api/devices', { name: '测试 WorkBuddy', sshHostIds: null, platform: 'workbuddy' });
     const id = created.body.device.id;
     const exported = await post(`/api/devices/${id}/export`, { syncKey: created.body.syncKey });
     const entry = join(exported.body.dirs.installDir, 'dist', 'server.mjs');
@@ -584,6 +582,9 @@ describe('插件端到端', () => {
 
   it('导出时没带同步配置的插件：引导用户绑定，用绑定码后可用', async () => {
     // 直接运行打包产物：插件目录里没有 hub.config.json，用户目录也是空的
+    const manual = await post('/api/devices', { name: '手动安装', platform: 'codex', autoSync: false, sshHostIds: null });
+    const manualId = manual.body.device.id;
+    const bindCode = (await post('/api/devices/' + manualId + '/export')).body.bindCode;
     const late = await PluginProcess.start(bundle, homeB, 'codex');
     try {
       const unbound = await late.call('hub_list');
@@ -596,7 +597,7 @@ describe('插件端到端', () => {
 
       const list = await late.call('hub_list');
       expect(list.json.sshHosts[0].alias).toBe('build');
-      expect(JSON.parse(readFileSync(join(homeB, '.agent-hub', 'config.json'), 'utf8'))).toMatchObject({ endpoint: base, deviceId: device.id, platform: 'codex' });
+      expect(JSON.parse(readFileSync(join(homeB, '.agent-hub', 'config.json'), 'utf8'))).toMatchObject({ endpoint: base, deviceId: manualId, platform: 'codex' });
       // 平台类型来自环境变量：技能落到 Codex 的目录
       expect(existsSync(join(homeB, '.codex', 'skills', 'hub-index', 'SKILL.md'))).toBe(true);
       expect(existsSync(join(homeB, '.zcode', 'skills'))).toBe(false);
@@ -612,7 +613,7 @@ describe('插件端到端', () => {
     expect((await cli(bundle, emptyHome, 'doctor')).status).toBe(1);
     const doctor = await cli(bundle, homeB, 'doctor');
     expect(doctor.status, doctor.stdout + doctor.stderr).toBe(0);
-    expect(doctor.stdout).toContain(`绑定：设备 ${device.id}`);
+    expect(doctor.stdout).toContain(`绑定：设备 ${manualId}`);
     expect(doctor.stdout).toContain('结果：正常');
     const set = await cli(bundle, homeB, 'config', 'set', '--interval', '60');
     expect(set.status, set.stdout + set.stderr).toBe(0);
@@ -621,7 +622,7 @@ describe('插件端到端', () => {
   });
 
   it('定时自动同步：平台改动后不用手动调用就会更新', async () => {
-    const installed = JSON.parse(readFileSync(join(workDir, 'data', 'plugins', 'zcode', device.id, 'agent-hub', 'hub.config.json'), 'utf8')) as Record<string, string>;
+    const installed = JSON.parse(readFileSync(join(homeA, '.agent-hub', device.id, 'identity.json'), 'utf8')) as Record<string, string>;
     const rt = new HubRuntime(
       {
         version: 1,
@@ -652,9 +653,23 @@ describe('插件端到端', () => {
     }
   });
 
+  it('取消单个目标授权后，即使插件未刷新列表也必须拒绝新连接', async () => {
+    const settings = { intervalSec: 300, autoSync: true };
+    const url = '/api/devices/' + device.id;
+    expect((await put(url, { ...settings, sshHostIds: [], dbConnectionIds: [] })).status).toBe(200);
+    expect((await proc.call('ssh_exec', { host: 'build', command: 'echo hub-ok' })).isError).toBe(true);
+    expect((await proc.call('db_query', { connection: 'orders', sql: 'SELECT 1' })).isError).toBe(true);
+    expect((await put(url, { ...settings, sshHostIds: null, dbConnectionIds: null })).status).toBe(200);
+    expect((await proc.call('ssh_exec', { host: 'build', command: 'echo hub-ok' })).isError).toBe(false);
+  });
+
   it('凭证在平台上被重置后，旧凭证同步失败并给出明确的处理办法', async () => {
     const rotated = await post(`/api/devices/${device.id}/rotate`);
     expect(rotated.status).toBe(200);
+    const blocked = await proc.call('ssh_exec', { host: 'build', command: 'echo hub-ok' });
+    expect(blocked.isError).toBe(true);
+    expect(existsSync(join(homeA, '.agent-hub', device.id, 'bundle.sealed'))).toBe(false);
+    expect((await proc.call('db_query', { connection: 'orders', sql: 'SELECT 1' })).isError).toBe(true);
     const failed = await proc.call('hub_sync');
     expect(failed.isError).toBe(true);
     expect(failed.text).toContain('重新导出插件');

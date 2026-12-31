@@ -11,6 +11,7 @@
     "@hub/core": "workspace:*",
     "@hub/shared": "workspace:*",
     "hono": "^4.6.0",
+    "otpauth": "^9.6.0",
     "zod": "^3.25.0"
   },
   "devDependencies": {

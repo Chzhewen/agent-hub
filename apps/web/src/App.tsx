@@ -15,6 +15,7 @@ import type { ReactNode } from 'react';
 import { Navigate, NavLink, Route, Routes, useLocation, useNavigate } from 'react-router';
 import { useAuth } from './auth.tsx';
 import { errorText } from './api.ts';
+import { TwoFactor } from './TwoFactor.tsx';
 import { ChangePassword } from './components.tsx';
 import { Databases } from './pages/Databases.tsx';
 import { Devices } from './pages/Devices.tsx';
@@ -70,6 +71,7 @@ function Shell({ children }: { children: ReactNode }) {
             <Typography.Text type="secondary">主机、数据库、技能与知识只维护一次，所有 agent 都能用</Typography.Text>
             <Space size={12}>
               <Typography.Text>{auth.username}</Typography.Text>
+              <TwoFactor />
               <ChangePassword />
               <Button type="text" size="small" icon={<LogoutOutlined />} onClick={() => void logout()}>
                 退出

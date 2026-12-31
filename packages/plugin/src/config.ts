@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { decodeBindCode } from '@hub/core';
+import { activateDevice, decodeBindCode, sha256Hex } from '@hub/core';
 import { PLATFORMS, SYNC_DEFAULT_INTERVAL_SEC, SYNC_MIN_INTERVAL_SEC, type Platform, type PluginConfig } from '@hub/shared';
 
 /** 用这个环境变量换一个用户目录：测试时用，免得碰真实的配置和技能。 */
@@ -157,6 +157,7 @@ export function saveUserConfig(config: PluginConfig, home = homedir()): string {
 /** 用平台给的绑定码生成身份配置；自动同步开关和间隔取自绑定码，平台类型和本机设置按环境补齐。 */
 export function configFromBindCode(code: string, env: NodeJS.ProcessEnv = process.env, home = homeDir(env)): PluginConfig {
   const payload = decodeBindCode(code);
+  if (!/^[A-Za-z0-9_-]{4,64}$/.test(payload.d) || !payload.k.startsWith('activate_')) throw new Error('请使用新导出的一次性绑定码');
   return withSettings(
     {
       version: 1,
@@ -185,4 +186,27 @@ export function skillsRoot(platform: Platform, home = homedir()): string {
     default:
       return join(home, '.zcode', 'skills');
   }
+}
+
+// 市场目录可能只读或被复制，长期凭证只保存在当前用户目录。
+export async function activateConfig(config: PluginConfig, home: string, marketplace = false): Promise<PluginConfig> {
+  if (!config.syncKey.startsWith('activate_')) return config;
+  const stamp = sha256Hex(config.syncKey);
+  const path = join(stateDir(config, home), 'identity.json');
+  if (marketplace && existsSync(path)) {
+    const text = readFileSync(path, 'utf8');
+    const saved = parseConfig(text);
+    if (saved && JSON.parse(text).stamp === stamp && saved.endpoint === config.endpoint && saved.deviceId === config.deviceId) {
+      return { ...config, syncKey: saved.syncKey };
+    }
+  }
+  const syncKey = await activateDevice(config.endpoint, config.deviceId, config.syncKey);
+  const identity = { ...config, syncKey };
+  if (marketplace) {
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    const tmp = path + '.' + process.pid + '.tmp';
+    writeFileSync(tmp, JSON.stringify({ ...identity, stamp }), { mode: 0o600, flag: 'wx' });
+    renameSync(tmp, path);
+  }
+  return identity;
 }
